@@ -103,7 +103,7 @@ def _get_subdomains(domain: str) -> List[str]:
 async def fetch_domain_intel(email: str) -> DomainResult:
     """Fetch full domain intelligence for the email's domain."""
     domain = email.split("@", 1)[-1].lower()
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     # Run WHOIS (blocking) in a thread pool
     whois_data = await loop.run_in_executor(None, _get_whois_data, domain)

@@ -13,3 +13,14 @@ pydantic-settings>=2.2.1
 itsdangerous==2.2.0
 email-validator==2.1.1
 aiofiles==23.2.1
+maigret>=0.6.6
+imagehash>=4.3.1
+Pillow>=10.0.0
+rapidfuzz>=3.6.0
+redis>=5.0.0
+phonenumbers>=8.13.0
+imagehash>=4.3.1
+Pillow>=10.0.0
+rapidfuzz>=3.6.0
+redis>=5.0.0
+phonenumbers>=8.13.0

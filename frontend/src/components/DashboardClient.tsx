@@ -1,12 +1,19 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { apiFetch } from "@/lib/api";
+import { streamSearchEvents } from "@/lib/sse";
+import IdentityGraph from "@/components/IdentityGraph";
+import { toast } from "sonner";
 import {
   Loader2, AlertCircle, ArrowLeft, MapPin, Building2, Users,
   Star, ExternalLink, Globe, ShieldAlert, ShieldCheck, ShieldX,
   Mail, Code2, BookOpen, Calendar, Link2, AlertTriangle,
   CheckCircle2, Server, Lock, Database, ChevronRight, Eye,
+  GitBranch, KeyRound, Sparkles, Search, Briefcase, GraduationCap,
+  Archive, FileText, Network, Download, Printer, FileWarning,
+  Phone, RefreshCw, GitCompare,
 } from "lucide-react";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import {
@@ -144,42 +151,155 @@ function DashboardSkeleton({ email }: { email?: string }) {
 }
 
 // ─── Main Component ───────────────────────────────────────────────────────────
-const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
-
 export default function DashboardClient({ searchId }: { searchId: string }) {
   const [status, setStatus] = useState<"pending" | "processing" | "completed" | "failed">("pending");
   const [data, setData] = useState<any>(null);
   const [email, setEmail] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
+  const [stage, setStage] = useState<string | null>(null);
+  const [progress, setProgress] = useState<number>(0);
+  const [streaming, setStreaming] = useState<boolean>(false);
+  const [deepScanningHandles, setDeepScanningHandles] = useState<Record<string, boolean>>({});
+  const [activeTab, setActiveTab] = useState<"dossier" | "graph" | "evidence">("dossier");
+  const [rescanning, setRescanning] = useState(false);
+  const [diffResult, setDiffResult] = useState<any | null>(null);
+  const deepScanAbortRef = useRef<AbortController | null>(null);
   const router = useRouter();
 
-  const fetchResults = useCallback(async () => {
-    try {
-      const res = await fetch(`${BACKEND_URL}/api/v1/search/${searchId}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      setEmail(json.email || "");
-      setStatus(json.status);
-      if (json.status === "completed" && json.results) setData(json.results);
-      if (json.status === "failed") setError(json.error_message || "Search failed.");
-    } catch (e: any) {
-      setError(e.message);
-      setStatus("failed");
-    }
-  }, [searchId]);
-
-  // Poll every 2.5 s until completed or failed
   useEffect(() => {
-    fetchResults();
-    const interval = setInterval(() => {
-      if (status === "completed" || status === "failed") {
-        clearInterval(interval);
+    const controller = new AbortController();
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    let cancelled = false;
+
+    const stopPolling = () => {
+      if (intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const fetchFinalResults = async () => {
+      const res = await apiFetch(`/api/v1/search/${searchId}/results`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        if (res.status === 401) throw new Error("Authentication required to view this search.");
+        if (res.status === 403) throw new Error("You are not authorized to view this search.");
+        if (res.status === 404) throw new Error("Search not found.");
+        throw new Error(`Failed to load results (HTTP ${res.status})`);
+      }
+      const json = await res.json();
+      if (cancelled) return;
+      if (json.email) setEmail(json.email);
+      if (json.status === "failed") {
+        setError(json.error || "Search failed.");
+        setStatus("failed");
         return;
       }
-      fetchResults();
-    }, 2500);
-    return () => clearInterval(interval);
-  }, [fetchResults, status]);
+      if (json.results) {
+        setData(json.results);
+      }
+      setStatus("completed");
+      setProgress(100);
+      setStreaming(false);
+    };
+
+    const checkStatus = async () => {
+      try {
+        const res = await apiFetch(`/api/v1/search/${searchId}/status`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          if (res.status === 401) throw new Error("Authentication required to view this search.");
+          if (res.status === 403) throw new Error("You are not authorized to view this search.");
+          if (res.status === 404) throw new Error("Search not found.");
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const json = await res.json();
+        if (cancelled) return;
+
+        setEmail(json.email || "");
+        const nextStatus = json.status as "pending" | "processing" | "completed" | "failed";
+
+        if (nextStatus === "completed") {
+          stopPolling();
+          await fetchFinalResults();
+        } else if (nextStatus === "failed") {
+          stopPolling();
+          setError(json.error_message || "Search failed.");
+          setStatus("failed");
+        } else {
+          setStatus(nextStatus);
+        }
+      } catch (e: any) {
+        if (e?.name === "AbortError" || cancelled) return;
+        stopPolling();
+        setError(e?.message || "Failed to fetch search status.");
+        setStatus("failed");
+      }
+    };
+
+    const startPollingFallback = () => {
+      if (cancelled || intervalId !== null) return;
+      setStreaming(false);
+      checkStatus();
+      intervalId = setInterval(checkStatus, 2000);
+    };
+
+    setStreaming(true);
+    streamSearchEvents(searchId, {
+      sinceSeq: 0,
+      signal: controller.signal,
+      onEvent: (ev) => {
+        if (cancelled) return;
+        if (ev.event === "partial_results" && ev.data) {
+          setData(ev.data);
+          if (ev.data.target || ev.data.email) {
+            setEmail(ev.data.target || ev.data.email);
+          }
+          setStatus((prev) => (prev === "completed" ? "completed" : "processing"));
+        } else if (ev.event === "pivot_discovered" && Array.isArray(ev.data?.pivots)) {
+          setData((prev: any) => {
+            if (!prev) return prev;
+            return { ...prev, pivots: ev.data.pivots };
+          });
+        } else if (ev.event === "resolved" && ev.data) {
+          setData((prev: any) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              social_profiles: ev.data.social_profiles ?? prev.social_profiles,
+              identity_graph: ev.data.identity_graph ?? prev.identity_graph,
+            };
+          });
+        } else if (ev.event === "stage" && ev.data) {
+          const nextStage = ev.data.stage as string;
+          setStage(nextStage);
+          if (typeof ev.data.progress === "number") {
+            setProgress(ev.data.progress);
+          }
+          if (nextStage === "completed") {
+            setStatus("completed");
+            setStreaming(false);
+          } else if (nextStage === "failed") {
+            setError(ev.data.error || "Search failed.");
+            setStatus("failed");
+            setStreaming(false);
+          } else {
+            setStatus("processing");
+          }
+        }
+      },
+      onFallbackToPolling: startPollingFallback,
+    });
+
+    return () => {
+      cancelled = true;
+      stopPolling();
+      controller.abort();
+      deepScanAbortRef.current?.abort();
+    };
+  }, [searchId]);
 
   // ─── Error / Failed ──────────────────────────────────────────────────────
   if (status === "failed") {
@@ -197,14 +317,14 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
     );
   }
 
-  // ─── Loading / Processing ────────────────────────────────────────────────
-  if (status !== "completed" || !data) {
+  // ─── Loading / Processing (before Wave 1 partial results arrive) ─────────
+  if (!data && (status === "pending" || status === "processing")) {
     return (
       <div className="max-w-6xl mx-auto p-4 md:p-8 space-y-6">
         <div className="flex items-center gap-3 text-indigo-400">
           <Loader2 className="w-5 h-5 animate-spin" />
           <span className="text-sm font-medium">
-            {status === "pending" ? "Queuing search…" : `Running OSINT modules for ${email || searchId}…`}
+            {status === "pending" ? "Queuing search…" : `Running Wave 1 OSINT modules for ${email || searchId}…`}
           </span>
         </div>
         <DashboardSkeleton email={email} />
@@ -212,15 +332,97 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
     );
   }
 
+  if (!data) {
+    return null;
+  }
+
   // ─── Data ready ──────────────────────────────────────────────────────────
   const {
     risk, breaches = [], domain, gravatar, github, google_data,
+    pgp, keybase, pivots = [], social_profiles = [], dorks = [],
+    professional, public_records, identity_graph, phone, errors = {},
     profiles = [], real_photos = [], accounts = [],
   } = data;
 
+  const confidentSocials = social_profiles.filter((sp: any) => sp.bucket !== "possible");
+  const possibleSocials = social_profiles.filter((sp: any) => sp.bucket === "possible");
+  const errorEntries = Object.entries(errors || {});
+
+  const handleExportJson = () => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `nexusprobe-${(data?.target || data?.email || searchId).replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRescan = async () => {
+    setRescanning(true);
+    try {
+      const targetVal = data?.target || data?.email || "";
+      const tType = data?.target_type || "email";
+      const res = await apiFetch("/api/v1/search", {
+        method: "POST",
+        body: JSON.stringify({
+          query: targetVal,
+          target_type: tType,
+          force_refresh: true,
+          ...(tType === "email" ? { email: targetVal.toLowerCase() } : {}),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || json.detail || "Re-scan failed");
+      }
+      router.push(`/dashboard/${json.search_id}`);
+    } catch (err: any) {
+      toast.error(err.message || "Re-scan failed");
+      setRescanning(false);
+    }
+  };
+
+  const handleComparePrevious = async () => {
+    try {
+      const res = await apiFetch(`/api/v1/search/${searchId}/diff/previous`);
+      const json = await res.json();
+      if (!res.ok) {
+        toast.info(json.detail || "No previous completed scan found for this target.");
+        return;
+      }
+      setDiffResult(json);
+    } catch {
+      toast.error("Failed to load scan diff.");
+    }
+  };
+
+  const displayTarget = data?.target || data?.email || "";
+  const targetTypeLabel = (data?.target_type || "email").toUpperCase();
   const riskColors = risk ? getRiskColor(risk.score) : null;
   const foundAccountCount = profiles.length;
   const breachCount = breaches.length;
+
+  const handlePivotSearch = async (pivotValue: string, pivotType: string) => {
+    const mappedType =
+      pivotType === "email" ? "email" : pivotType === "name" ? "name" : "username";
+    try {
+      const res = await apiFetch("/api/v1/search", {
+        method: "POST",
+        body: JSON.stringify({
+          query: pivotValue,
+          target_type: mappedType,
+          ...(mappedType === "email" ? { email: pivotValue } : {}),
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success && json.search_id) {
+        router.push(`/dashboard/${json.search_id}`);
+      }
+    } catch {
+      // ignore navigation error
+    }
+  };
 
   // Resolve the best available profile image from the scan result
   const avatarUrl =
@@ -231,17 +433,81 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
     data?.gravatar?.avatar_url ||
     null;
 
+  const handleDeepScanPivot = async (handle: string) => {
+    const clean = handle.replace(/^@/, "").trim();
+    if (!clean || deepScanningHandles[clean]) return;
+
+    setDeepScanningHandles((prev) => ({ ...prev, [clean]: true }));
+    try {
+      const res = await apiFetch(`/api/v1/search/${searchId}/pivot`, {
+        method: "POST",
+        body: JSON.stringify({ handle: clean, include_maigret: true }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setDeepScanningHandles((prev) => ({ ...prev, [clean]: false }));
+        return;
+      }
+
+      deepScanAbortRef.current?.abort();
+      const dsController = new AbortController();
+      deepScanAbortRef.current = dsController;
+      setStreaming(true);
+
+      await streamSearchEvents(searchId, {
+        sinceSeq: json.stream_from_seq ?? 0,
+        signal: dsController.signal,
+        onEvent: (ev) => {
+          if (ev.event === "partial_results" && ev.data) {
+            setData(ev.data);
+          } else if (ev.event === "stage") {
+            setStage(ev.data?.stage || null);
+            if (ev.data?.stage === "deep_scan_completed" || ev.data?.stage === "failed") {
+              setDeepScanningHandles((prev) => ({ ...prev, [clean]: false }));
+              setStreaming(false);
+            }
+          }
+        },
+        onFallbackToPolling: () => {
+          setDeepScanningHandles((prev) => ({ ...prev, [clean]: false }));
+          setStreaming(false);
+        },
+      });
+    } catch {
+      setDeepScanningHandles((prev) => ({ ...prev, [clean]: false }));
+    }
+  };
+
   return (
     <div className="max-w-6xl mx-auto p-4 md:p-8 space-y-10">
 
-      {/* ── Back button ── */}
-      <button
-        onClick={() => router.push("/")}
-        className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors group"
-      >
-        <ArrowLeft className="w-4 h-4 group-hover:-translate-x-0.5 transition-transform" />
-        New Search
-      </button>
+      {/* ── Back button & Live Pipeline Stepper ── */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <button
+          onClick={() => router.push("/")}
+          className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors group"
+        >
+          <ArrowLeft className="w-4 h-4 group-hover:-translate-x-0.5 transition-transform" />
+          New Search
+        </button>
+
+        {(streaming || status === "processing") && (
+          <div className="flex flex-wrap items-center gap-2 text-xs bg-indigo-500/10 border border-indigo-500/20 px-3 py-1.5 rounded-full">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+            <span className="text-indigo-300 font-medium">
+              {stage === "wave1_started" && "Wave 1: Seed Lookup"}
+              {stage === "pivots_extracted" && "Extracting Pivots"}
+              {stage === "wave2_started" && "Wave 2: Social & SERP Fan-Out"}
+              {stage === "public_records" && "Checking Public Records & Archives"}
+              {stage === "professional_enrichment" && "Enriching Professional Profile"}
+              {stage === "maigret_started" && "Wave 3: Maigret Broad Scan"}
+              {stage === "deep_scan_started" && "Running Deep Scan"}
+              {!stage && "Streaming Live Results…"}
+            </span>
+            {progress > 0 && <span className="text-indigo-400/80 font-mono">{progress}%</span>}
+          </div>
+        )}
+      </div>
 
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {/* HERO — Email + Risk Gauge + Summary Stats                          */}
@@ -273,9 +539,14 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
                   </div>
                 )}
                 <div>
-                  <p className="text-xs text-muted-foreground uppercase tracking-widest mb-1">Investigating</p>
+                  <div className="flex items-center justify-center md:justify-start gap-2 mb-1">
+                    <p className="text-xs text-muted-foreground uppercase tracking-widest">Investigating</p>
+                    <Badge variant="outline" className="text-[10px] px-2 py-0 border-indigo-500/30 text-indigo-300 bg-indigo-500/10">
+                      {targetTypeLabel}
+                    </Badge>
+                  </div>
                   <h1 className="text-2xl md:text-3xl font-black tracking-tight font-mono text-slate-100 break-all">
-                    {data.email}
+                    {displayTarget}
                   </h1>
                 </div>
               </div>
@@ -317,31 +588,220 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
         </CardContent>
       </Card>
 
+      {/* ── 3-Tab Switcher ── */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3 print:hidden">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab("dossier")}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${
+              activeTab === "dossier"
+                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+            }`}
+          >
+            <Eye className="w-3.5 h-3.5" />
+            Dossier
+            <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px]">
+              {confidentSocials.length + (professional ? 1 : 0)}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("graph")}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${
+              activeTab === "graph"
+                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+            }`}
+          >
+            <Network className="w-3.5 h-3.5" />
+            Identity Graph
+            <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px]">
+              {identity_graph?.nodes?.length ?? 0}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("evidence")}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${
+              activeTab === "evidence"
+                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+            }`}
+          >
+            <FileWarning className="w-3.5 h-3.5" />
+            Possible & Raw Evidence
+            <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px]">
+              {possibleSocials.length + errorEntries.length}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={handleRescan} disabled={rescanning} className="gap-1.5 text-xs">
+            <RefreshCw className={`w-3.5 h-3.5 ${rescanning ? "animate-spin" : ""}`} /> Re-Scan
+          </Button>
+          <Button variant="outline" size="sm" onClick={handleComparePrevious} className="gap-1.5 text-xs">
+            <GitCompare className="w-3.5 h-3.5" /> Compare Prev
+          </Button>
+          <Button variant="outline" size="sm" onClick={handleExportJson} className="gap-1.5 text-xs">
+            <Download className="w-3.5 h-3.5" /> Export JSON
+          </Button>
+          <a
+            href={`/api/v1/export/${searchId}/pdf`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={buttonVariants({ variant: "outline", size: "sm", className: "gap-1.5 text-xs" })}
+          >
+            <FileText className="w-3.5 h-3.5" /> Export PDF
+          </a>
+          <Button variant="outline" size="sm" onClick={() => window.print()} className="gap-1.5 text-xs">
+            <Printer className="w-3.5 h-3.5" /> Print
+          </Button>
+        </div>
+      </div>
+
+      {diffResult && (
+        <Card className="border-indigo-500/30 bg-indigo-500/[0.05] print:hidden">
+          <CardContent className="p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <GitCompare className="w-4 h-4 text-indigo-400" />
+                <span className="font-semibold text-sm">Changes Since Previous Scan</span>
+                <Badge variant="outline" className="text-[10px]">
+                  Risk Δ {diffResult.risk_delta >= 0 ? `+${diffResult.risk_delta}` : diffResult.risk_delta}
+                </Badge>
+              </div>
+              <Button size="sm" variant="ghost" onClick={() => setDiffResult(null)}>Close</Button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-2 rounded bg-white/[0.03] border border-white/5">
+                <p className="text-muted-foreground">Added Profiles</p>
+                <p className="text-base font-bold text-emerald-400">+{diffResult.added_profiles?.length ?? 0}</p>
+              </div>
+              <div className="p-2 rounded bg-white/[0.03] border border-white/5">
+                <p className="text-muted-foreground">Added Breaches</p>
+                <p className="text-base font-bold text-red-400">+{diffResult.added_breaches?.length ?? 0}</p>
+              </div>
+              <div className="p-2 rounded bg-white/[0.03] border border-white/5">
+                <p className="text-muted-foreground">Added Pivots</p>
+                <p className="text-base font-bold text-indigo-400">+{diffResult.added_pivots?.length ?? 0}</p>
+              </div>
+              <div className="p-2 rounded bg-white/[0.03] border border-white/5">
+                <p className="text-muted-foreground">Added Public Recs</p>
+                <p className="text-base font-bold text-amber-400">+{diffResult.added_public_records?.length ?? 0}</p>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {activeTab === "dossier" && (
+        <>
+
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {/* PROFILE PHOTOS GRID — Only real person photos                       */}
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {real_photos.length > 0 && (
         <section className="space-y-4">
           <SectionHeader icon={<Eye className="w-5 h-5" />} title="Profile Photos" />
-          <div className="flex flex-wrap gap-4">
-            {real_photos.map((av: any, idx: number) => (
-              <div key={idx} className="relative group cursor-pointer">
-                <div className="w-20 h-20 rounded-2xl overflow-hidden border-2 border-white/10 shadow-lg group-hover:border-indigo-500/50 transition-all duration-200 group-hover:scale-105">
-                  <img
-                    src={av.url}
-                    alt={av.platform}
-                    className="w-full h-full object-cover"
-                    onError={(e) => {
-                      (e.currentTarget as HTMLImageElement).src = `https://ui-avatars.com/api/?name=${encodeURIComponent(av.platform)}&background=1f2937&color=6b7280&size=80`;
-                    }}
-                  />
+          <div className="flex flex-wrap gap-5">
+            {real_photos.map((av: any, idx: number) => {
+              const isHttp = typeof av.url === "string" && /^https?:\/\//i.test(av.url);
+              return (
+                <div key={idx} className="flex flex-col items-center gap-2">
+                  <div className="relative group">
+                    <div className="w-20 h-20 rounded-2xl overflow-hidden border-2 border-white/10 shadow-lg group-hover:border-indigo-500/50 transition-all duration-200 group-hover:scale-105">
+                      <img
+                        src={av.url}
+                        alt={av.platform}
+                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          (e.currentTarget as HTMLImageElement).src = `https://ui-avatars.com/api/?name=${encodeURIComponent(av.platform)}&background=1f2937&color=6b7280&size=80`;
+                        }}
+                      />
+                    </div>
+                    <Badge className="absolute -bottom-2 left-1/2 -translate-x-1/2 text-[9px] px-1.5 py-0.5 bg-background border border-white/10 whitespace-nowrap">
+                      {av.platform}
+                    </Badge>
+                  </div>
+                  {isHttp && (
+                    <div className="flex items-center gap-1 pt-1 text-[10px] text-muted-foreground print:hidden">
+                      <a
+                        href={`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(av.url)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 hover:text-foreground"
+                        title="Reverse search on Google Lens"
+                      >
+                        Lens
+                      </a>
+                      <a
+                        href={`https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:${encodeURIComponent(av.url)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 hover:text-foreground"
+                        title="Reverse search on Bing Visual"
+                      >
+                        Bing
+                      </a>
+                      <a
+                        href={`https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(av.url)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 hover:text-foreground"
+                        title="Reverse search on Yandex"
+                      >
+                        Yandex
+                      </a>
+                    </div>
+                  )}
                 </div>
-                <Badge className="absolute -bottom-2 left-1/2 -translate-x-1/2 text-[9px] px-1.5 py-0.5 bg-background border border-white/10 whitespace-nowrap">
-                  {av.platform}
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* PHONE INTELLIGENCE                                                   */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {phone && (
+        <section className="space-y-4">
+          <SectionHeader icon={<Phone className="w-5 h-5 text-emerald-400" />} title="Phone Intelligence" />
+          <Card className="border-white/5 bg-white/[0.03]">
+            <CardContent className="p-6 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4 text-xs">
+              <div>
+                <p className="text-muted-foreground">E.164</p>
+                <p className="font-mono font-semibold text-sm">{phone.e164 || phone.raw}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Status</p>
+                <Badge variant="outline" className={`mt-0.5 text-[10px] ${phone.valid ? "border-emerald-500/30 text-emerald-300" : "border-red-500/30 text-red-300"}`}>
+                  {phone.valid ? "Valid" : "Invalid"}
                 </Badge>
               </div>
-            ))}
-          </div>
+              <div>
+                <p className="text-muted-foreground">Region</p>
+                <p className="font-semibold">{phone.region || "Unknown"}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Carrier</p>
+                <p className="font-semibold">{phone.carrier || "Unknown"}</p>
+              </div>
+              <div>
+                <p className="text-muted-foreground">Line Type</p>
+                <p className="font-mono font-semibold">{phone.line_type || "UNKNOWN"}</p>
+              </div>
+              {phone.timezones?.length > 0 && (
+                <div className="col-span-full">
+                  <p className="text-muted-foreground">Timezones</p>
+                  <p className="font-mono text-slate-300">{phone.timezones.join(", ")}</p>
+                </div>
+              )}
+            </CardContent>
+          </Card>
         </section>
       )}
 
@@ -673,6 +1133,594 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
       </section>
 
       {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* DISCOVERED PIVOTS                                                    */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {pivots.length > 0 && (
+        <section className="space-y-4">
+          <SectionHeader
+            icon={<GitBranch className="w-5 h-5 text-indigo-400" />}
+            title="Discovered Pivots"
+            count={pivots.length}
+            countColor="bg-indigo-500/15 text-indigo-300"
+          />
+          <Card className="border-white/5 bg-white/[0.03]">
+            <CardContent className="p-5 flex flex-wrap gap-2.5">
+              {pivots.map((p: any, idx: number) => {
+                const isClickable = p.pivot_type === "username" || p.pivot_type === "name" || p.pivot_type === "email";
+                const isUsername = p.pivot_type === "username";
+                const isScanning = Boolean(deepScanningHandles[p.value]);
+                const confStyle =
+                  p.confidence === "high"
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                    : p.confidence === "medium"
+                    ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                    : "border-white/10 bg-white/5 text-muted-foreground";
+                return (
+                  <div
+                    key={`${p.pivot_type}-${p.value}-${idx}`}
+                    title={`Source: ${p.source} (${p.confidence} confidence)`}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs ${confStyle}`}
+                  >
+                    <span className="uppercase text-[10px] opacity-70 font-semibold">{p.pivot_type}</span>
+                    <span className="font-mono font-semibold">{p.value}</span>
+                    <span className="text-[10px] opacity-60">• {p.source}</span>
+                    {isUsername && (
+                      p.deep_scanned ? (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200 text-[10px] font-semibold">
+                          <CheckCircle2 className="w-3 h-3" /> Deep Scanned
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isScanning}
+                          onClick={() => handleDeepScanPivot(p.value)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-200 text-[10px] font-semibold transition-colors disabled:opacity-50"
+                        >
+                          {isScanning ? (
+                            <><Loader2 className="w-2.5 h-2.5 animate-spin" /> Scanning</>
+                          ) : (
+                            "Deep Scan"
+                          )}
+                        </button>
+                      )
+                    )}
+                    {isClickable && (
+                      <button
+                        type="button"
+                        onClick={() => handlePivotSearch(p.value, p.pivot_type)}
+                        title="Open in new search"
+                        className="p-0.5 rounded hover:bg-white/10 transition-colors"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </CardContent>
+          </Card>
+        </section>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* SOCIAL PROFILES (VERIFIED & LIKELY WAVE 2/3 ENRICHMENT)              */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {confidentSocials.length > 0 && (
+        <section className="space-y-4">
+          <SectionHeader
+            icon={<Sparkles className="w-5 h-5 text-cyan-400" />}
+            title="Verified & Likely Social Profiles"
+            count={confidentSocials.length}
+            countColor="bg-cyan-500/15 text-cyan-300"
+          />
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {confidentSocials.map((sp: any) => (
+              <Card key={`${sp.platform}-${sp.url}`} className="border-white/5 bg-white/[0.03] hover:border-cyan-500/30 transition-colors">
+                <CardContent className="p-5 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      {sp.avatar_url ? (
+                        <img
+                          src={sp.avatar_url}
+                          alt={sp.username}
+                          referrerPolicy="no-referrer"
+                          className="w-10 h-10 rounded-full object-cover border border-white/10 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded-full bg-white/5 flex items-center justify-center text-cyan-400 shrink-0">
+                          {getPlatformIcon(sp.platform)}
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="font-semibold text-sm truncate">{sp.display_name || sp.username}</p>
+                        <p className="text-xs font-mono text-muted-foreground truncate">
+                          {sp.platform} • @{sp.username}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] ${
+                          sp.bucket === "verified" || sp.confidence === "high"
+                            ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
+                            : "border-amber-500/30 text-amber-300 bg-amber-500/10"
+                        }`}
+                      >
+                        {sp.bucket ? `${sp.bucket} ${Math.round((sp.confidence_score ?? 0) * 100)}%` : sp.confidence}
+                      </Badge>
+                      <span className="text-[9px] text-muted-foreground uppercase tracking-wider">
+                        {sp.source === "maigret" ? "Maigret" : "Verified API"}
+                      </span>
+                    </div>
+                  </div>
+                  {sp.bio && (
+                    <p className="text-xs text-muted-foreground line-clamp-2">{sp.bio}</p>
+                  )}
+                  {sp.match_reasons?.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {sp.match_reasons.slice(0, 2).map((reason: string) => (
+                        <span key={reason} className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300/90 border border-emerald-500/15 truncate max-w-[220px]">
+                          {reason}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {sp.extracted_fields && Object.keys(sp.extracted_fields).length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {Object.entries(sp.extracted_fields).slice(0, 3).map(([k, v]) => (
+                        <span key={k} className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-muted-foreground truncate max-w-[160px]">
+                          {k}: {String(v)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between pt-1 text-xs text-muted-foreground">
+                    <span>
+                      {sp.followers != null ? `${sp.followers.toLocaleString()} followers` : sp.location || ""}
+                    </span>
+                    <a
+                      href={sp.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-cyan-400 hover:underline font-medium"
+                    >
+                      View <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* PGP & KEYBASE CRYPTOGRAPHIC VERIFICATION                             */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {(pgp?.found || keybase?.found) && (
+        <section className="space-y-4">
+          <SectionHeader
+            icon={<KeyRound className="w-5 h-5 text-emerald-400" />}
+            title="Cryptographic Identity (PGP & Keybase)"
+          />
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {pgp?.found && (
+              <Card className="border-white/5 bg-white/[0.03]">
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm font-semibold flex items-center justify-between">
+                    <span>OpenPGP Keyserver</span>
+                    {pgp.key_url && (
+                      <a href={pgp.key_url} target="_blank" rel="noopener noreferrer" className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1">
+                        Key <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-2 text-xs">
+                  {pgp.fingerprint && (
+                    <p className="font-mono text-muted-foreground truncate">FP: {pgp.fingerprint}</p>
+                  )}
+                  {pgp.uids?.map((uid: string) => (
+                    <p key={uid} className="font-mono text-slate-200 bg-white/[0.03] px-2.5 py-1 rounded border border-white/5">
+                      {uid}
+                    </p>
+                  ))}
+                </CardContent>
+              </Card>
+            )}
+            {keybase?.found && (
+              <Card className="border-white/5 bg-white/[0.03]">
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm font-semibold flex items-center justify-between">
+                    <span>Keybase (@{keybase.username})</span>
+                    {keybase.profile_url && (
+                      <a href={keybase.profile_url} target="_blank" rel="noopener noreferrer" className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1">
+                        Profile <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-2 text-xs">
+                  {keybase.full_name && <p className="font-semibold text-sm">{keybase.full_name}</p>}
+                  {keybase.bio && <p className="text-muted-foreground">{keybase.bio}</p>}
+                  {keybase.proofs?.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {keybase.proofs.map((pr: any, i: number) => (
+                        <a
+                          key={`${pr.proof_type}-${pr.nametag}-${i}`}
+                          href={pr.service_url || keybase.profile_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 hover:brightness-125"
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          {pr.proof_type}: {pr.nametag}
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* WEB MENTIONS & LINKEDIN DORKS                                        */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {dorks.length > 0 && (
+        <section className="space-y-4">
+          <SectionHeader
+            icon={<Search className="w-5 h-5 text-blue-400" />}
+            title="Web Mentions & LinkedIn"
+            count={dorks.length}
+            countColor="bg-blue-500/15 text-blue-300"
+          />
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {dorks.map((d: any, idx: number) => {
+              const isLinkedIn = d.source === "linkedin" || String(d.url || "").includes("linkedin.com");
+              return (
+                <Card
+                  key={`${d.url}-${idx}`}
+                  className={`border-white/5 bg-white/[0.03] ${isLinkedIn ? "border-blue-500/30 bg-blue-500/[0.04]" : ""}`}
+                >
+                  <CardContent className="p-4 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <a
+                        href={d.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-sm text-blue-300 hover:underline line-clamp-1"
+                      >
+                        {d.title}
+                      </a>
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] shrink-0 ${
+                          isLinkedIn
+                            ? "border-blue-500/40 bg-blue-500/15 text-blue-300"
+                            : "border-white/10 text-muted-foreground"
+                        }`}
+                      >
+                        {isLinkedIn ? "LinkedIn" : d.source || "web"}
+                      </Badge>
+                    </div>
+                    {d.snippet && (
+                      <p className="text-xs text-muted-foreground line-clamp-2">{d.snippet}</p>
+                    )}
+                    <p className="text-[11px] font-mono text-muted-foreground/70 truncate">{d.url}</p>
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* PROFESSIONAL & LINKEDIN PROFILE                                      */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {professional && (
+        <section className="space-y-4">
+          <SectionHeader
+            icon={<Briefcase className="w-5 h-5 text-sky-400" />}
+            title="Professional & LinkedIn Profile"
+          />
+          <Card className="border-sky-500/20 bg-sky-500/[0.03]">
+            <CardContent className="p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-xl font-bold">{professional.full_name || displayTarget}</h3>
+                    <Badge variant="outline" className="text-[10px] border-sky-500/30 bg-sky-500/10 text-sky-300 uppercase">
+                      {professional.provider}
+                    </Badge>
+                    <Badge
+                      variant="outline"
+                      className={`text-[10px] ${
+                        professional.confidence === "high"
+                          ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
+                          : professional.confidence === "medium"
+                          ? "border-amber-500/30 text-amber-300 bg-amber-500/10"
+                          : "border-white/10 text-muted-foreground"
+                      }`}
+                    >
+                      {professional.confidence}
+                    </Badge>
+                  </div>
+                  {professional.headline && (
+                    <p className="text-sm text-slate-200">{professional.headline}</p>
+                  )}
+                  <div className="flex flex-wrap gap-3 text-xs text-muted-foreground pt-1">
+                    {(professional.current_role || professional.current_company) && (
+                      <span className="inline-flex items-center gap-1">
+                        <Building2 className="w-3.5 h-3.5 text-sky-400" />
+                        {[professional.current_role, professional.current_company].filter(Boolean).join(" @ ")}
+                        {professional.current_company_domain && (
+                          <span className="font-mono text-sky-300/80">({professional.current_company_domain})</span>
+                        )}
+                      </span>
+                    )}
+                    {professional.location && (
+                      <span className="inline-flex items-center gap-1">
+                        <MapPin className="w-3.5 h-3.5 text-sky-400" />
+                        {professional.location}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {professional.linkedin_url && (
+                  <a
+                    href={professional.linkedin_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={buttonVariants({ variant: "outline", size: "sm", className: "gap-1.5 border-sky-500/30 text-sky-300 hover:bg-sky-500/10 shrink-0" })}
+                  >
+                    LinkedIn Profile <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
+
+              {professional.summary && (
+                <p className="text-xs text-muted-foreground leading-relaxed border-l-2 border-sky-500/30 pl-3">
+                  {professional.summary}
+                </p>
+              )}
+
+              {professional.work_history?.length > 0 && (
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Work History</p>
+                  <div className="space-y-2 border-l border-white/10 pl-4">
+                    {professional.work_history.map((w: any, i: number) => (
+                      <div key={`${w.company}-${i}`} className="text-xs space-y-0.5">
+                        <p className="font-semibold text-slate-200">
+                          {w.role ? `${w.role} — ` : ""}{w.company}
+                        </p>
+                        {w.date_range && <p className="text-muted-foreground font-mono text-[11px]">{w.date_range}</p>}
+                        {w.description && <p className="text-muted-foreground line-clamp-2">{w.description}</p>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {professional.education?.length > 0 && (
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Education</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {professional.education.map((edu: any, i: number) => (
+                      <div key={`${edu.school}-${i}`} className="flex items-start gap-2 text-xs bg-white/[0.03] p-2.5 rounded-lg border border-white/5">
+                        <GraduationCap className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                        <div>
+                          <p className="font-semibold text-slate-200">{edu.school}</p>
+                          {(edu.degree || edu.field_of_study) && (
+                            <p className="text-muted-foreground">{[edu.degree, edu.field_of_study].filter(Boolean).join(" in ")}</p>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {professional.skills?.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {professional.skills.slice(0, 12).map((sk: string) => (
+                    <span key={sk} className="text-[11px] px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-muted-foreground">
+                      {sk}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </section>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* PUBLIC RECORDS & WEB ARCHIVES                                        */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {public_records && (
+        public_records.wayback?.length > 0 ||
+        public_records.academic_profiles?.length > 0 ||
+        public_records.corporate_records?.length > 0 ||
+        public_records.sec_filings?.length > 0 ||
+        public_records.notices?.length > 0
+      ) && (
+        <section className="space-y-4">
+          <SectionHeader
+            icon={<Archive className="w-5 h-5 text-amber-400" />}
+            title="Public Records & Web Archives"
+          />
+          <div className="space-y-4">
+            {public_records.wayback?.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {public_records.wayback.map((wb: any) => (
+                  <Card key={wb.target_url} className="border-white/5 bg-white/[0.03]">
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm font-semibold flex items-center justify-between gap-2">
+                        <span className="truncate font-mono">{wb.target_url}</span>
+                        <Badge variant="outline" className="text-[10px] border-amber-500/30 bg-amber-500/10 text-amber-300 shrink-0">
+                          {wb.snapshot_count} snapshots
+                        </Badge>
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-2.5 text-xs">
+                      <p className="text-muted-foreground font-mono">
+                        Captured: {wb.first_capture} → {wb.last_capture}
+                      </p>
+                      {wb.notable_urls?.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {wb.notable_urls.map((snap: any) => (
+                            <a
+                              key={snap.archive_url}
+                              href={snap.archive_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-amber-200 hover:brightness-125"
+                            >
+                              <FileText className="w-3 h-3" />
+                              {snap.category || "archive"} ({snap.timestamp})
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            )}
+
+            {public_records.academic_profiles?.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {public_records.academic_profiles.map((ap: any) => (
+                  <Card key={ap.openalex_id} className="border-white/5 bg-white/[0.03]">
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm font-semibold flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-2">
+                          <BookOpen className="w-4 h-4 text-emerald-400" />
+                          {ap.display_name}
+                        </span>
+                        <a href={ap.profile_url} target="_blank" rel="noopener noreferrer" className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1">
+                          OpenAlex <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-3 text-xs">
+                      <div className="flex flex-wrap gap-2">
+                        <Badge variant="outline" className="text-[10px] border-emerald-500/30 text-emerald-300 bg-emerald-500/10">
+                          {ap.works_count} works
+                        </Badge>
+                        <Badge variant="outline" className="text-[10px] border-white/10">
+                          {ap.cited_by_count.toLocaleString()} citations
+                        </Badge>
+                        {ap.h_index != null && (
+                          <Badge variant="outline" className="text-[10px] border-white/10">
+                            h-index {ap.h_index}
+                          </Badge>
+                        )}
+                      </div>
+                      {ap.affiliations?.length > 0 && (
+                        <p className="text-muted-foreground">{ap.affiliations.join(" · ")}</p>
+                      )}
+                      {ap.top_works?.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          {ap.top_works.slice(0, 3).map((w: any, idx: number) => (
+                            <div key={`${w.title}-${idx}`} className="flex items-start justify-between gap-2 bg-white/[0.02] p-2 rounded border border-white/5">
+                              <a
+                                href={w.url || ap.profile_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-slate-200 hover:underline line-clamp-1"
+                              >
+                                {w.title}
+                              </a>
+                              <span className="text-muted-foreground font-mono shrink-0">
+                                {w.publication_year || ""}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            )}
+
+            {(public_records.corporate_records?.length > 0 || public_records.sec_filings?.length > 0) && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {public_records.corporate_records?.length > 0 && (
+                  <Card className="border-white/5 bg-white/[0.03]">
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm font-semibold">Corporate Directorships (OpenCorporates)</CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-2 text-xs">
+                      {public_records.corporate_records.map((cr: any, i: number) => (
+                        <div key={`${cr.company_name}-${i}`} className="flex items-center justify-between gap-2 p-2 rounded bg-white/[0.02] border border-white/5">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-200 truncate">{cr.company_name}</p>
+                            <p className="text-muted-foreground">
+                              {[cr.position, cr.jurisdiction_code?.toUpperCase()].filter(Boolean).join(" · ")}
+                            </p>
+                          </div>
+                          {cr.source_url && (
+                            <a href={cr.source_url} target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:underline shrink-0">
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                        </div>
+                      ))}
+                    </CardContent>
+                  </Card>
+                )}
+
+                {public_records.sec_filings?.length > 0 && (
+                  <Card className="border-white/5 bg-white/[0.03]">
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm font-semibold">SEC EDGAR Filings</CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-2 text-xs">
+                      {public_records.sec_filings.map((sf: any, i: number) => (
+                        <div key={`${sf.accession_number || sf.entity_name}-${i}`} className="flex items-center justify-between gap-2 p-2 rounded bg-white/[0.02] border border-white/5">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <Badge variant="outline" className="text-[10px] border-amber-500/30 text-amber-300">
+                                {sf.form_type}
+                              </Badge>
+                              <span className="font-semibold text-slate-200 truncate">{sf.entity_name}</span>
+                            </div>
+                            {sf.filed_date && <p className="text-muted-foreground font-mono mt-0.5">{sf.filed_date}</p>}
+                          </div>
+                          {sf.filing_url && (
+                            <a href={sf.filing_url} target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:underline shrink-0">
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                        </div>
+                      ))}
+                    </CardContent>
+                  </Card>
+                )}
+              </div>
+            )}
+
+            {public_records.notices?.length > 0 && (
+              <div className="text-xs text-muted-foreground/80 flex flex-wrap gap-2">
+                {public_records.notices.map((n: string) => (
+                  <span key={n} className="px-2.5 py-1 rounded bg-white/[0.03] border border-white/5">
+                    {n}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
       {/* DOMAIN INTELLIGENCE                                                  */}
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {domain && (
@@ -698,6 +1746,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
                 <div className="space-y-3">
                   <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">Email Security</p>
                   <div className="space-y-2 text-sm">
+                    {domain.organization && <DomainRow label="Organization" value={domain.organization} />}
+                    {domain.email_pattern && <DomainRow label="Email Pattern" value={domain.email_pattern} mono />}
                     <SecurityRow label="SPF" value={domain.spf_record} />
                     <SecurityRow label="DMARC" value={domain.dmarc_record} />
                     {domain.mx_records?.length > 0 && (
@@ -711,9 +1761,127 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
                   </div>
                 </div>
               </div>
+
+              {domain.contacts?.length > 0 && (
+                <div className="mt-6 pt-5 border-t border-white/10 space-y-3">
+                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">
+                    Discovered Domain Contacts ({domain.contacts.length})
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                    {domain.contacts.map((ct: any) => (
+                      <div key={ct.email} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white/[0.02] border border-white/5">
+                        <div className="min-w-0">
+                          <p className="font-mono font-semibold text-slate-200 truncate">{ct.email}</p>
+                          <p className="text-muted-foreground truncate">
+                            {[ct.first_name, ct.last_name].filter(Boolean).join(" ") || "Contact"}
+                            {ct.position ? ` · ${ct.position}` : ""}
+                          </p>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handlePivotSearch(ct.email, "email")}
+                          className="h-7 px-2.5 text-[11px] shrink-0"
+                        >
+                          Pivot Scan
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </CardContent>
           </Card>
         </section>
+      )}
+
+      {/* ─── Close Tab 1 & Render Tab 2 / Tab 3 ────────────────────────── */}
+        </>
+      )}
+
+      {activeTab === "graph" && (
+        <section className="space-y-4">
+          <SectionHeader icon={<Network className="w-5 h-5 text-indigo-400" />} title="Identity Correlation Graph" />
+          <IdentityGraph graph={identity_graph} />
+        </section>
+      )}
+
+      {activeTab === "evidence" && (
+        <div className="space-y-8">
+          <section className="space-y-4">
+            <SectionHeader
+              icon={<FileWarning className="w-5 h-5 text-amber-400" />}
+              title="Possible / Unverified Matches (<40%)"
+              count={possibleSocials.length}
+              countColor="bg-amber-500/15 text-amber-300"
+            />
+            {possibleSocials.length > 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {possibleSocials.map((sp: any) => (
+                  <Card key={`${sp.platform}-${sp.url}`} className="border-white/5 bg-white/[0.02] opacity-85">
+                    <CardContent className="p-4 space-y-2.5 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-sm truncate">{sp.display_name || sp.username}</p>
+                          <p className="font-mono text-muted-foreground truncate">{sp.platform} • @{sp.username}</p>
+                        </div>
+                        <Badge variant="outline" className="text-[10px] border-white/10 text-muted-foreground shrink-0">
+                          {Math.round((sp.confidence_score ?? 0) * 100)}%
+                        </Badge>
+                      </div>
+                      {sp.match_reasons?.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {sp.match_reasons.map((r: string) => (
+                            <span key={r} className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-muted-foreground border border-white/5">
+                              {r}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex justify-end">
+                        <a href={sp.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-cyan-400 hover:underline">
+                          Inspect <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            ) : (
+              <Card className="border-white/5 bg-white/[0.02]">
+                <CardContent className="p-5 text-xs text-muted-foreground">
+                  No low-confidence matches were filtered out for this search.
+                </CardContent>
+              </Card>
+            )}
+          </section>
+
+          <section className="space-y-4">
+            <SectionHeader
+              icon={<AlertCircle className="w-5 h-5 text-slate-400" />}
+              title="Module Audit & Error Log"
+              count={errorEntries.length}
+            />
+            {errorEntries.length > 0 ? (
+              <Card className="border-white/5 bg-white/[0.02]">
+                <CardContent className="p-4 space-y-2 text-xs">
+                  {errorEntries.map(([mod, msg]) => (
+                    <div key={mod} className="flex items-start justify-between gap-3 p-2 rounded bg-red-500/5 border border-red-500/15">
+                      <span className="font-mono font-semibold text-red-300 shrink-0">{mod}</span>
+                      <span className="text-muted-foreground break-all">{String(msg)}</span>
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+            ) : (
+              <Card className="border-white/5 bg-white/[0.02]">
+                <CardContent className="p-5 text-xs text-muted-foreground">
+                  All executed OSINT modules completed without errors.
+                </CardContent>
+              </Card>
+            )}
+          </section>
+        </div>
       )}
 
       {/* ─── Ethical Disclaimer ─────────────────────────────────────────── */}

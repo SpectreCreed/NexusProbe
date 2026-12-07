@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from app.config import settings
+from app.utils.auth import get_safe_redirect
 
 router = APIRouter(prefix="/auth")
 templates = Jinja2Templates(directory="app/templates")
@@ -30,9 +31,10 @@ async def login_submit(
     password: str = Form(...),
     next: str = Form("/"),
 ):
+    safe_next = get_safe_redirect(next)
     if not settings.has_supabase:
         # Dev mode: accept any credentials
-        resp = RedirectResponse(url=next, status_code=303)
+        resp = RedirectResponse(url=safe_next, status_code=303)
         resp.set_cookie("user_email", email, httponly=True, max_age=86400 * 7)
         return resp
 
@@ -40,14 +42,14 @@ async def login_submit(
         from app.database import get_supabase
         client = get_supabase()
         auth_resp = client.auth.sign_in_with_password({"email": email, "password": password})
-        resp = RedirectResponse(url=next, status_code=303)
+        resp = RedirectResponse(url=safe_next, status_code=303)
         resp.set_cookie("access_token", auth_resp.session.access_token, httponly=True, max_age=3600)
         resp.set_cookie("user_email", email, httponly=True, max_age=86400 * 7)
         return resp
     except Exception as exc:
         return templates.TemplateResponse("auth/login.html", {
             "request": request,
-            "next": next,
+            "next": safe_next,
             "error": "Invalid email or password.",
             "supabase_configured": settings.has_supabase,
         })

@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import Optional
+from typing import List, Optional
 
 
 class Settings(BaseSettings):
@@ -26,8 +26,58 @@ class Settings(BaseSettings):
     github_access_token: Optional[str] = None
     gh_token: Optional[str] = None
 
+    # SERP APIs (optional - priority: Brave -> SerpAPI -> Serper -> Mojeek fallback)
+    brave_search_api_key: Optional[str] = None
+    serpapi_api_key: Optional[str] = None
+    serper_api_key: Optional[str] = None
+    osint_http_timeout: float = 8.0
+
     # Proxy (optional for scraping)
     http_proxy: Optional[str] = None
+
+    # Maigret & SSE Streaming (Phase 2)
+    maigret_enabled: bool = True
+    maigret_top_sites: int = 150
+    maigret_batch_size: int = 50
+    maigret_timeout: int = 15
+    maigret_excluded_tags: List[str] = ["nsfw", "dating"]
+    maigret_max_auto_handles: int = 2
+    sse_heartbeat_seconds: int = 15
+    sse_channel_ttl_seconds: int = 600
+
+    # Professional enrichment waterfall (Phase 3)
+    enrichment_waterfall: str = "serp_linkedin,hunter,pdl,apollo"
+    hunter_api_key: Optional[str] = None
+    pdl_api_key: Optional[str] = None
+    apollo_api_key: Optional[str] = None
+    apollo_reveal_personal_emails: bool = False
+
+    # Public records & archives (Phase 3)
+    opencorporates_api_token: Optional[str] = None
+    sec_edgar_user_agent: str = "NexusProbe/1.0 (osint-research@localhost)"
+    openalex_mailto: Optional[str] = None
+    public_records_timeout_s: float = 15.0
+    wayback_timeout_s: float = 25.0
+
+    # Caching, Rate Limiting & Entity Resolution (Phase 4)
+    redis_url: Optional[str] = None
+    cache_ttl_seconds: int = 86400
+    rate_limit_per_minute: int = 20
+    avatar_match_enabled: bool = True
+
+    # Caching, Rate Limiting & Entity Resolution (Phase 4)
+    redis_url: Optional[str] = None
+    cache_ttl_seconds: int = 86400
+    rate_limit_per_minute: int = 20
+    avatar_match_enabled: bool = True
+
+    # CORS (comma-separated origins)
+    allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+
+    @property
+    def cors_origins(self) -> list[str]:
+        origins = [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+        return origins or ["http://localhost:3000", "http://127.0.0.1:3000"]
 
 
     @property
@@ -47,6 +97,10 @@ class Settings(BaseSettings):
     @property
     def has_github(self) -> bool:
         return bool(self.github_auth_token)
+
+    @property
+    def enrichment_provider_order(self) -> List[str]:
+        return [p.strip().lower() for p in self.enrichment_waterfall.split(",") if p.strip()]
 
 
 settings = Settings()

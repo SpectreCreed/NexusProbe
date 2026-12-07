@@ -25,18 +25,44 @@ Endpoints:
 """
 from __future__ import annotations
 
+import asyncio
+import csv
 import json
 import re
 import io
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Request, HTTPException, Header
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, HTTPException, Header, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, EmailStr
 
 from app import database
 from app.config import settings
-from app.services.osint_runner import run_osint
+from app.models import (
+    BulkBatchResponse,
+    BulkCreateRequest,
+    BulkTargetInput,
+    OptOutRequest,
+    OptOutResponse,
+    OsintResults,
+    PivotDeepScanRequest,
+    PivotDeepScanResponse,
+    SearchCreate,
+    SearchType,
+)
+from app.services.bulk_service import (
+    create_bulk_batch,
+    export_bulk_batch_csv,
+    export_bulk_batch_json,
+    get_bulk_batch,
+    run_bulk_batch,
+)
+from app.services.diff_service import compute_scan_diff
+from app.services.event_bus import event_bus
+from app.services.optout import add_optout, is_opted_out, remove_optout
+from app.services.osint_runner import is_deep_scan_active, run_osint, run_pivot_deep_scan
+from app.utils.auth import extract_user_id, verify_search_access
+from app.utils.rate_limit import enforce_rate_limit
 
 router = APIRouter(prefix="/api/v1", tags=["mobile-api"])
 
@@ -52,18 +78,7 @@ def _extract_user(request: Request, authorization: Optional[str] = None) -> Opti
     Priority: Authorization header → cookie.
     Returns Supabase user ID string or None (guest mode).
     """
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.removeprefix("Bearer ").strip()
-        if token and settings.has_supabase:
-            try:
-                client = database.get_supabase()
-                user = client.auth.get_user(token)
-                return str(user.user.id) if user and user.user else None
-            except Exception:
-                pass
-    if settings.has_supabase:
-        return None
-    return request.cookies.get("user_email")
+    return extract_user_id(request, authorization)
 
 
 def _error(message: str, status_code: int = 400) -> JSONResponse:
@@ -137,13 +152,10 @@ async def api_register(body: RegisterRequest):
 
 @router.post("/auth/logout", summary="Invalidate the current session")
 async def api_logout(authorization: Optional[str] = Header(None)):
-    if settings.has_supabase and authorization and authorization.startswith("Bearer "):
-        try:
-            client = database.get_supabase()
-            client.auth.sign_out()
-        except Exception:
-            pass
-    return _ok(message="Logged out.")
+    resp = _ok(message="Logged out.")
+    resp.delete_cookie("access_token")
+    resp.delete_cookie("user_email")
+    return resp
 
 
 # ---------------------------------------------------------------------------
@@ -151,10 +163,13 @@ async def api_logout(authorization: Optional[str] = Header(None)):
 # ---------------------------------------------------------------------------
 
 class SearchRequest(BaseModel):
-    email: str
+    email: Optional[str] = None
+    query: Optional[str] = None
+    target_type: Optional[SearchType] = None
+    force_refresh: bool = False
 
 
-@router.post("/search", summary="Kick off an OSINT search")
+@router.post("/search", summary="Kick off an OSINT search", dependencies=[Depends(enforce_rate_limit)])
 async def api_start_search(
     body: SearchRequest,
     background_tasks: BackgroundTasks,
@@ -162,25 +177,43 @@ async def api_start_search(
     authorization: Optional[str] = Header(None),
 ):
     """
-    Validates the email, creates a search record, queues the OSINT job.
-    Returns the search_id immediately; poll /status for progress.
+    Validates the target (email, username, full name, domain, or phone),
+    creates a search record, and queues the 3-wave OSINT job.
     """
-    email = body.email.strip().lower()
+    try:
+        validated = SearchCreate(
+            email=body.email,
+            query=body.query,
+            target_type=body.target_type,
+            force_refresh=body.force_refresh,
+        )
+    except Exception as exc:
+        return _error(str(exc))
 
-    if not EMAIL_REGEX.match(email):
-        return _error(f"'{email}' is not a valid email address.")
+    target = validated.query or ""
+    target_type = validated.target_type or SearchType.EMAIL
+    if await is_opted_out(target):
+        raise HTTPException(status_code=451, detail="Target has opted out of searches.")
+    display_label = f"@{target}" if target_type == SearchType.USERNAME else target
 
     user_id = _extract_user(request, authorization)
-    record = database.create_search(user_id=user_id, email=email)
+    record = database.create_search(user_id=user_id, email=display_label)
     search_id = record["id"]
 
-    # Queue background OSINT job (same runner used by web)
-    background_tasks.add_task(run_osint, search_id, email)
+    # Queue background OSINT job (2-arg call for EMAIL preserves test/caller compatibility)
+    if body.force_refresh:
+        background_tasks.add_task(run_osint, search_id, target, target_type, True)
+    elif target_type == SearchType.EMAIL:
+        background_tasks.add_task(run_osint, search_id, target)
+    else:
+        background_tasks.add_task(run_osint, search_id, target, target_type)
 
     return _ok(
         {
             "search_id": search_id,
-            "email": email,
+            "target": target,
+            "target_type": target_type.value,
+            "email": display_label,
             "status": "processing",
         },
         message="Search started.",
@@ -188,14 +221,17 @@ async def api_start_search(
 
 
 @router.get("/search/{search_id}/status", summary="Poll OSINT job status")
-async def api_search_status(search_id: str):
+async def api_search_status(
+    search_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
     """
     Lightweight polling endpoint.
     Returns: status (pending|processing|completed|failed), progress_pct estimate.
     """
-    record = database.get_search(search_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Search not found")
+    user_id = _extract_user(request, authorization)
+    record = verify_search_access(database.get_search(search_id), user_id)
 
     status = record.get("status", "pending")
 
@@ -219,14 +255,17 @@ async def api_search_status(search_id: str):
 
 
 @router.get("/search/{search_id}/results", summary="Get full OSINT results")
-async def api_search_results(search_id: str):
+async def api_search_results(
+    search_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
     """
     Returns the complete OSINT payload once the job is completed.
     Clients should poll /status first and only call this when status == 'completed'.
     """
-    record = database.get_search(search_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Search not found")
+    user_id = _extract_user(request, authorization)
+    record = verify_search_access(database.get_search(search_id), user_id)
 
     status = record.get("status", "pending")
 
@@ -257,6 +296,130 @@ async def api_search_results(search_id: str):
     )
 
 
+@router.get("/search/{search_id}/stream", summary="Stream live OSINT progress via SSE")
+async def api_search_stream(
+    search_id: str,
+    request: Request,
+    since: int = Query(0, ge=0),
+    authorization: Optional[str] = Header(None),
+):
+    """
+    Server-Sent Events stream for live Wave 1/2/3 & Deep Scan updates.
+    Replays buffered events from `since` and falls back to DB snapshot if evicted.
+    """
+    user_id = _extract_user(request, authorization)
+    record = verify_search_access(database.get_search(search_id), user_id)
+
+    async def event_generator():
+        # DB fallback for completed/failed searches not currently in event_bus
+        if not event_bus.has_channel(search_id) and record.get("status") in ("completed", "failed"):
+            status_val = record.get("status")
+            if status_val == "completed":
+                results_payload = record.get("results") or {}
+                yield f"id: 1\nevent: partial_results\ndata: {json.dumps(results_payload)}\n\n"
+                yield f"id: 2\nevent: stage\ndata: {json.dumps({'stage': 'completed', 'progress': 100})}\n\n"
+            else:
+                err_payload = {"stage": "failed", "error": record.get("error_message") or "Search failed."}
+                yield f"id: 1\nevent: stage\ndata: {json.dumps(err_payload)}\n\n"
+            return
+
+        sub_iter = event_bus.subscribe(search_id, since_seq=since)
+        next_task: Optional[asyncio.Task] = None
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                if next_task is None:
+                    next_task = asyncio.create_task(sub_iter.__anext__())
+                done, _ = await asyncio.wait(
+                    {next_task},
+                    timeout=float(settings.sse_heartbeat_seconds),
+                )
+                if not done:
+                    yield ": heartbeat\n\n"
+                    continue
+                try:
+                    msg = next_task.result()
+                except StopAsyncIteration:
+                    break
+                finally:
+                    next_task = None
+                yield f"id: {msg.seq}\nevent: {msg.event}\ndata: {json.dumps(msg.data)}\n\n"
+        finally:
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+            await sub_iter.aclose()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post(
+    "/search/{search_id}/pivot",
+    status_code=202,
+    summary="Run human-in-the-loop Deep Scan on a discovered username pivot",
+    dependencies=[Depends(enforce_rate_limit)],
+)
+async def api_pivot_deep_scan(
+    search_id: str,
+    body: PivotDeepScanRequest,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    """
+    Triggers Maigret + curated social checks on a specific handle and merges
+    findings into the existing search record while streaming via SSE.
+    """
+    user_id = _extract_user(request, authorization)
+    verify_search_access(database.get_search(search_id), user_id)
+
+    cleaned_handle = body.handle.strip().lstrip("@")
+    if not cleaned_handle or len(cleaned_handle) > 64 or " " in cleaned_handle:
+        return _error("Invalid handle for deep scan.", status_code=400)
+
+    if await is_opted_out(cleaned_handle):
+        raise HTTPException(status_code=451, detail="Target has opted out of searches.")
+
+    if is_deep_scan_active(search_id, cleaned_handle):
+        return _error(f"Deep scan already in progress for '{cleaned_handle}'.", status_code=409)
+
+    stream_from_seq = event_bus.reopen(search_id)
+    asyncio.create_task(
+        run_pivot_deep_scan(
+            search_id,
+            cleaned_handle,
+            include_maigret=body.include_maigret,
+            top_sites=body.top_sites,
+        )
+    )
+    resp_model = PivotDeepScanResponse(
+        search_id=search_id,
+        handle=cleaned_handle,
+        status="scanning",
+        stream_from_seq=stream_from_seq,
+    )
+    return JSONResponse(resp_model.model_dump(), status_code=202)
+
+
+@router.post("/optout", status_code=201, response_model=OptOutResponse, summary="Opt out a target from OSINT searches")
+async def api_add_optout(body: OptOutRequest):
+    target_hash = await add_optout(body.target, reason=body.reason)
+    return OptOutResponse(status="opted_out", target_hash=target_hash)
+
+
+@router.delete("/optout", status_code=200, response_model=OptOutResponse, summary="Remove a target opt-out")
+async def api_remove_optout(body: OptOutRequest):
+    target_hash = await remove_optout(body.target)
+    return OptOutResponse(status="removed", target_hash=target_hash)
+
+
 @router.delete("/search/{search_id}", summary="Delete a search record")
 async def api_delete_search(
     search_id: str,
@@ -264,9 +427,8 @@ async def api_delete_search(
     authorization: Optional[str] = Header(None),
 ):
     """Removes a search record. Only the owning user may delete their records."""
-    record = database.get_search(search_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Search not found")
+    user_id = _extract_user(request, authorization)
+    verify_search_access(database.get_search(search_id), user_id)
 
     if settings.has_supabase:
         try:
@@ -284,6 +446,123 @@ async def api_delete_search(
     return _ok(message="Search deleted.")
 
 
+@router.get("/search/{search_id}/diff/{other_id}", summary="Compare two scans of the same target")
+async def api_search_diff(
+    search_id: str,
+    other_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    """
+    Compare `search_id` against `other_id` (or `other_id='previous'` to auto-select
+    the most recent prior completed scan of the same target).
+    """
+    user_id = _extract_user(request, authorization)
+    newer_rec = verify_search_access(database.get_search(search_id), user_id)
+
+    if other_id == "previous":
+        pool = (
+            database.get_user_searches(user_id, limit=100)
+            if user_id
+            else database.get_all_searches(limit=100)
+        )
+        target_key = (newer_rec.get("email") or "").strip().lower()
+        newer_created = str(newer_rec.get("created_at") or "")
+        candidates = [
+            s
+            for s in pool
+            if s.get("id") != search_id
+            and s.get("status") == "completed"
+            and (s.get("email") or "").strip().lower() == target_key
+            and str(s.get("created_at") or "") <= newer_created
+        ]
+        if not candidates:
+            raise HTTPException(status_code=404, detail="No previous completed scan found for this target.")
+        older_rec = candidates[0]
+    else:
+        older_rec = verify_search_access(database.get_search(other_id), user_id)
+
+    older_res = OsintResults(**(older_rec.get("results") or {}))
+    newer_res = OsintResults(**(newer_rec.get("results") or {}))
+    diff = compute_scan_diff(older_res, newer_res, older_rec["id"], newer_rec["id"])
+    return JSONResponse(diff.model_dump(mode="json"))
+
+
+# ---------------------------------------------------------------------------
+# Bulk JSON API endpoints (Phase 5)
+# ---------------------------------------------------------------------------
+
+@router.post("/bulk", status_code=202, summary="Start a bulk multi-target OSINT batch", dependencies=[Depends(enforce_rate_limit)])
+async def api_bulk_create(
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    """Accepts JSON BulkCreateRequest or multipart CSV upload."""
+    user_id = _extract_user(request, authorization)
+    ctype = (request.headers.get("content-type") or "").lower()
+    targets: list[BulkTargetInput] = []
+    force_refresh = False
+
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        force_refresh = str(form.get("force_refresh") or "false").lower() in ("1", "true", "yes")
+        default_type = str(form.get("target_type") or "auto")
+        upload = form.get("file")
+        if upload is not None and hasattr(upload, "read"):
+            raw_bytes = await upload.read()
+            text = raw_bytes.decode("utf-8", errors="replace")
+            reader = csv.reader(io.StringIO(text))
+            for idx, row in enumerate(reader):
+                if not row:
+                    continue
+                first = row[0].strip()
+                if idx == 0 and first.lower() in ("target", "email", "query"):
+                    continue
+                t_type = row[1].strip() if len(row) > 1 and row[1].strip() else default_type
+                targets.append(BulkTargetInput(target=first, target_type=t_type))
+    else:
+        raw_body = await request.json()
+        parsed = BulkCreateRequest(**raw_body)
+        targets = parsed.targets
+        force_refresh = parsed.force_refresh
+
+    if not targets:
+        return _error("No targets provided for bulk scan.", status_code=400)
+
+    batch = create_bulk_batch(targets, user_id=user_id, force_refresh=force_refresh)
+    asyncio.create_task(run_bulk_batch(batch.batch_id))
+    return JSONResponse(batch.model_dump(mode="json"), status_code=202)
+
+
+@router.get("/bulk/{batch_id}", response_model=BulkBatchResponse, summary="Get bulk batch status")
+async def api_bulk_status(batch_id: str):
+    batch = get_bulk_batch(batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Bulk batch not found.")
+    return batch
+
+
+@router.get("/bulk/{batch_id}/export", summary="Export bulk batch results as JSON or CSV")
+async def api_bulk_export(batch_id: str, format: str = Query("json", pattern="^(json|csv)$")):
+    if format == "csv":
+        content = export_bulk_batch_csv(batch_id)
+        if content is None:
+            raise HTTPException(status_code=404, detail="Bulk batch not found.")
+        return StreamingResponse(
+            io.BytesIO(content.encode("utf-8")),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=nexusprobe_bulk_{batch_id[:8]}.csv"},
+        )
+    content = export_bulk_batch_json(batch_id)
+    if content is None:
+        raise HTTPException(status_code=404, detail="Bulk batch not found.")
+    return StreamingResponse(
+        io.BytesIO(content.encode("utf-8")),
+        media_type="application/json",
+        headers={"Content-Disposition": f"attachment; filename=nexusprobe_bulk_{batch_id[:8]}.json"},
+    )
+
+
 # ---------------------------------------------------------------------------
 # History endpoints
 # ---------------------------------------------------------------------------
@@ -292,30 +571,41 @@ async def api_delete_search(
 async def api_history(
     request: Request,
     authorization: Optional[str] = Header(None),
+    target_type: Optional[str] = None,
+    q: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
 ):
     """Returns the authenticated user's search history (most recent first)."""
     user_id = _extract_user(request, authorization)
 
+    fetch_limit = max(limit + offset, 100)
     if user_id:
-        searches = database.get_user_searches(user_id, limit=limit)
+        searches = database.get_user_searches(user_id, limit=fetch_limit)
     else:
-        # Guest mode — return all recent searches (no user filter)
-        searches = database.get_all_searches(limit=limit)
+        searches = database.get_all_searches(limit=fetch_limit)
 
-    # Strip heavy results payload from list view
-    slim_searches = [
-        {
+    filtered = []
+    for s in searches:
+        res = s.get("results") or {}
+        s_type = str(res.get("target_type") or "email").lower()
+        target_val = str(res.get("target") or s.get("email") or "")
+        if target_type and target_type.lower() != "all" and s_type != target_type.lower():
+            continue
+        if q and q.strip().lower() not in target_val.lower():
+            continue
+        filtered.append({
             "id": s.get("id"),
             "email": s.get("email"),
+            "target": target_val,
+            "target_type": s_type,
             "status": s.get("status"),
+            "risk_score": (res.get("risk") or {}).get("score"),
             "created_at": s.get("created_at"),
-        }
-        for s in searches
-    ]
+        })
 
-    return JSONResponse({"searches": slim_searches, "total": len(slim_searches)})
+    sliced = filtered[offset : offset + limit]
+    return JSONResponse({"searches": sliced, "total": len(filtered)})
 
 
 @router.get("/history/recent", summary="Get last 5 searches for home screen")
@@ -348,13 +638,19 @@ async def api_recent(
 # ---------------------------------------------------------------------------
 
 @router.get("/export/{search_id}/json", summary="Download results as JSON")
-async def api_export_json(search_id: str):
-    record = database.get_search(search_id)
-    if not record or record.get("status") != "completed":
+async def api_export_json(
+    search_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    record = verify_search_access(database.get_search(search_id), user_id)
+    if record.get("status") != "completed":
         raise HTTPException(status_code=404, detail="Results not available")
 
     content = json.dumps(record.get("results", {}), indent=2, default=str)
-    filename = f"osint_{record['email'].replace('@', '_at_')}_{search_id[:8]}.json"
+    raw_name = f"osint_{record['email'].replace('@', '_at_')}_{search_id[:8]}.json"
+    filename = raw_name.encode("ascii", errors="ignore").decode("ascii") or f"osint_{search_id[:8]}.json"
 
     return StreamingResponse(
         io.BytesIO(content.encode()),
@@ -364,16 +660,22 @@ async def api_export_json(search_id: str):
 
 
 @router.get("/export/{search_id}/pdf", summary="Download results as PDF")
-async def api_export_pdf(search_id: str):
-    record = database.get_search(search_id)
-    if not record or record.get("status") != "completed":
+async def api_export_pdf(
+    search_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    record = verify_search_access(database.get_search(search_id), user_id)
+    if record.get("status") != "completed":
         raise HTTPException(status_code=404, detail="Results not available")
 
     try:
         # Re-use the PDF generator from reports route
         from app.routes.reports import _generate_pdf
         pdf_bytes = _generate_pdf(record)
-        filename = f"osint_{record['email'].replace('@', '_at_')}_{search_id[:8]}.pdf"
+        raw_name = f"osint_{record['email'].replace('@', '_at_')}_{search_id[:8]}.pdf"
+        filename = raw_name.encode("ascii", errors="ignore").decode("ascii") or f"osint_{search_id[:8]}.pdf"
         return StreamingResponse(
             io.BytesIO(pdf_bytes),
             media_type="application/pdf",

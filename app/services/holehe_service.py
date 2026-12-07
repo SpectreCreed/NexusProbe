@@ -71,7 +71,7 @@ def _holehe_base_command() -> List[str]:
 
 async def check_accounts(email: str) -> List[AccountEntry]:
     """Check account registrations via Holehe."""
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     results = await loop.run_in_executor(None, _run_holehe_subprocess, email)
     return results
 

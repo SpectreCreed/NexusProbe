@@ -2,17 +2,20 @@
 FastAPI application entry point.
 """
 from __future__ import annotations
-from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
-from fastapi.middleware.cors import CORSMiddleware
+
+import asyncio
 from contextlib import asynccontextmanager
 import os
 
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
 from app.config import settings
-from app.routes import search, auth, reports
 from app.routes import api as mobile_api
-from app.routes import bulk
+from app.routes import auth, bulk, reports, search
+from app.services.event_bus import event_bus
+from app.services.maigret_service import warm_up_maigret_db
 
 
 @asynccontextmanager
@@ -25,7 +28,23 @@ async def lifespan(app: FastAPI):
     print(f"  GitHub:    {'[OK] Token configured' if settings.has_github else '[--] No token configured'}")
     print(f"  Debug:     {settings.app_debug}")
     print("=" * 60)
-    yield
+
+    await warm_up_maigret_db()
+
+    async def _cleanup_loop():
+        while True:
+            await asyncio.sleep(60)
+            event_bus.cleanup_expired(settings.sse_channel_ttl_seconds)
+
+    cleanup_task = asyncio.create_task(_cleanup_loop())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(
@@ -39,10 +58,10 @@ app = FastAPI(
 # In production, replace "*" with your specific origins.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],          # tighten in production
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # Static files

@@ -113,7 +113,9 @@ def get_user_searches(user_id: str, limit: int = 50) -> List[Dict]:
         except Exception as exc:
             print(f"[DB] get_user_searches failed: {exc}")
     # Fallback
-    return [s for s in _memory_store["searches"] if s.get("user_id") == user_id][:limit]
+    user_records = [s for s in _memory_store["searches"] if s.get("user_id") == user_id]
+    user_records.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return user_records[:limit]
 
 
 def get_all_searches(limit: int = 50) -> List[Dict]:

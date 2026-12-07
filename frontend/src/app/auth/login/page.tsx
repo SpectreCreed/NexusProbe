@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
+import { apiFetch, setAuthToken } from "@/lib/api";
 
 export default function LoginPage() {
   const [email, setEmail] = useState("");
@@ -21,9 +22,8 @@ export default function LoginPage() {
     setLoading(true);
     
     try {
-      const res = await fetch("/api/v1/auth/login", {
+      const res = await apiFetch("/api/v1/auth/login", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email, password }),
       });
       const data = await res.json();
@@ -32,9 +32,8 @@ export default function LoginPage() {
         throw new Error(data.error || "Login failed");
       }
       
-      // Store token (in a real app you might use cookies or next-auth)
       if (data.access_token) {
-        localStorage.setItem("access_token", data.access_token);
+        setAuthToken(data.access_token);
       }
       
       toast.success(data.message || "Logged in successfully");

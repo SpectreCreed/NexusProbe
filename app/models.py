@@ -1,11 +1,81 @@
 from __future__ import annotations
-from typing import Optional, List, Any, Dict
-from pydantic import BaseModel, EmailStr
+from enum import Enum
+import re
+from typing import Optional, List, Any, Dict, Literal
+from pydantic import BaseModel, EmailStr, Field, model_validator
 from datetime import datetime
 
 
+class SearchType(str, Enum):
+    EMAIL = "email"
+    USERNAME = "username"
+    NAME = "name"
+    DOMAIN = "domain"
+    PHONE = "phone"
+
+
+class ConfidenceLevel(str, Enum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+_EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$")
+_PHONE_CANDIDATE_RE = re.compile(r"^[\+\d][\d\s\-\(\)\.]{6,}$")
+
+
 class SearchCreate(BaseModel):
-    email: EmailStr
+    email: Optional[EmailStr] = None
+    query: Optional[str] = None
+    target_type: Optional[SearchType] = None
+    force_refresh: bool = False
+
+    @model_validator(mode="after")
+    def _normalize_target(self) -> "SearchCreate":
+        if self.email and not self.query:
+            self.query = str(self.email).strip().lower()
+            self.target_type = SearchType.EMAIL
+            return self
+
+        raw = (self.query or "").strip()
+        if not raw:
+            raise ValueError("Search query or email is required.")
+
+        if self.target_type is None:
+            if _EMAIL_RE.match(raw):
+                self.target_type = SearchType.EMAIL
+            elif _PHONE_CANDIDATE_RE.match(raw):
+                self.target_type = SearchType.PHONE
+            elif raw.startswith("@") or " " not in raw:
+                self.target_type = SearchType.USERNAME
+            else:
+                self.target_type = SearchType.NAME
+
+        if self.target_type == SearchType.EMAIL:
+            normalized = raw.lower()
+            if not _EMAIL_RE.match(normalized):
+                raise ValueError(f"'{raw}' is not a valid email address.")
+            self.query = normalized
+            self.email = normalized
+        elif self.target_type == SearchType.USERNAME:
+            cleaned = raw.lstrip("@").strip()
+            if len(cleaned) < 2 or " " in cleaned:
+                raise ValueError("Username must be at least 2 characters without spaces.")
+            self.query = cleaned
+        elif self.target_type == SearchType.PHONE:
+            if not _PHONE_CANDIDATE_RE.match(raw):
+                raise ValueError(f"'{raw}' is not a valid phone number.")
+            self.query = raw
+        elif self.target_type == SearchType.DOMAIN:
+            cleaned_dom = raw.lower().removeprefix("https://").removeprefix("http://").split("/", 1)[0].strip()
+            if "." not in cleaned_dom or " " in cleaned_dom:
+                raise ValueError(f"'{raw}' is not a valid domain.")
+            self.query = cleaned_dom
+        else:
+            if len(raw) < 2:
+                raise ValueError("Search query must be at least 2 characters.")
+            self.query = raw
+        return self
 
 
 class BreachEntry(BaseModel):
@@ -34,7 +104,30 @@ class AccountEntry(BaseModel):
     location: Optional[str] = None
     bio: Optional[str] = None
     joined_at: Optional[str] = None
-    extra: Optional[Dict[str, Any]] = {}
+    confidence: Optional[ConfidenceLevel] = None
+    extra: Optional[Dict[str, Any]] = Field(default_factory=dict)
+
+
+class DomainContact(BaseModel):
+    email: str
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    position: Optional[str] = None
+    department: Optional[str] = None
+    confidence: Optional[int] = None
+    linkedin: Optional[str] = None
+
+
+class PhoneResult(BaseModel):
+    raw: str
+    e164: Optional[str] = None
+    national: Optional[str] = None
+    country_code: Optional[int] = None
+    region: Optional[str] = None
+    carrier: Optional[str] = None
+    line_type: Optional[str] = None
+    timezones: List[str] = Field(default_factory=list)
+    valid: bool = False
 
 
 class DomainResult(BaseModel):
@@ -47,6 +140,17 @@ class DomainResult(BaseModel):
     dmarc_record: Optional[str] = None
     nameservers: Optional[List[str]] = []
     subdomains: Optional[List[str]] = []  # Phase 2: crt.sh subdomain enumeration
+    organization: Optional[str] = None
+    email_pattern: Optional[str] = None
+    contacts: List[DomainContact] = Field(default_factory=list)
+
+
+class GravatarAccount(BaseModel):
+    shortname: str
+    domain: Optional[str] = None
+    username: Optional[str] = None
+    url: Optional[str] = None
+    verified: bool = True
 
 
 class GravatarResult(BaseModel):
@@ -55,6 +159,11 @@ class GravatarResult(BaseModel):
     display_name: Optional[str] = None
     profile_url: Optional[str] = None
     has_custom_avatar: bool = False  # True only if a real (non-default) photo exists
+    preferred_username: Optional[str] = None
+    about_me: Optional[str] = None
+    location: Optional[str] = None
+    urls: List[Dict[str, str]] = Field(default_factory=list)
+    accounts: List[GravatarAccount] = Field(default_factory=list)
 
 
 class GitHubProfile(BaseModel):
@@ -68,12 +177,136 @@ class GitHubProfile(BaseModel):
     company: Optional[str] = None
     location: Optional[str] = None
     blog: Optional[str] = None
+    twitter_username: Optional[str] = None
     followers: Optional[int] = None
     following: Optional[int] = None
     public_repos: Optional[int] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
-    top_repos: Optional[List[Dict[str, Any]]] = []
+    top_repos: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
+    commit_emails: List[str] = Field(default_factory=list)
+    commit_names: List[str] = Field(default_factory=list)
+
+
+class PgpResult(BaseModel):
+    found: bool = False
+    fingerprint: Optional[str] = None
+    uids: List[str] = Field(default_factory=list)
+    names: List[str] = Field(default_factory=list)
+    emails: List[str] = Field(default_factory=list)
+    key_url: Optional[str] = None
+
+
+class KeybaseProof(BaseModel):
+    proof_type: str
+    nametag: str
+    service_url: Optional[str] = None
+    state: Optional[int] = None
+
+
+class KeybaseResult(BaseModel):
+    found: bool = False
+    username: Optional[str] = None
+    full_name: Optional[str] = None
+    bio: Optional[str] = None
+    location: Optional[str] = None
+    avatar_url: Optional[str] = None
+    profile_url: Optional[str] = None
+    proofs: List[KeybaseProof] = Field(default_factory=list)
+
+
+class DiscoveredPivot(BaseModel):
+    pivot_type: Literal["username", "name", "email", "domain", "social_url"]
+    value: str
+    source: str
+    confidence: ConfidenceLevel
+    deep_scanned: bool = False
+
+
+class SocialProfile(BaseModel):
+    platform: str
+    username: str
+    url: str
+    display_name: Optional[str] = None
+    bio: Optional[str] = None
+    avatar_url: Optional[str] = None
+    followers: Optional[int] = None
+    location: Optional[str] = None
+    confidence: ConfidenceLevel = ConfidenceLevel.MEDIUM
+    source_pivot: Optional[str] = None
+    source: str = "social_service"
+    tags: List[str] = Field(default_factory=list)
+    extracted_fields: Dict[str, str] = Field(default_factory=dict)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+    confidence_score: float = 0.0
+    match_reasons: List[str] = Field(default_factory=list)
+    bucket: Literal["verified", "likely", "possible"] = "possible"
+
+
+class GraphNode(BaseModel):
+    id: str
+    label: str
+    node_type: Literal[
+        "seed",
+        "pivot",
+        "social",
+        "professional",
+        "academic",
+        "corporate",
+        "domain",
+    ]
+    confidence: float = 1.0
+    url: Optional[str] = None
+    avatar_url: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class GraphEdge(BaseModel):
+    id: str
+    source: str
+    target: str
+    relationship: str
+    confidence: float = 1.0
+
+
+class IdentityGraph(BaseModel):
+    nodes: List[GraphNode] = Field(default_factory=list)
+    edges: List[GraphEdge] = Field(default_factory=list)
+
+
+class OptOutRequest(BaseModel):
+    target: str = Field(..., min_length=2, max_length=320)
+    reason: Optional[str] = Field(default=None, max_length=256)
+
+
+class OptOutResponse(BaseModel):
+    status: Literal["opted_out", "removed"]
+    target_hash: str
+
+
+SearchStage = Literal[
+    "wave1_started",
+    "pivots_extracted",
+    "wave2_started",
+    "maigret_started",
+    "deep_scan_started",
+    "deep_scan_completed",
+    "completed",
+    "failed",
+]
+
+
+class PivotDeepScanRequest(BaseModel):
+    handle: str
+    include_maigret: bool = True
+    top_sites: Optional[int] = None
+
+
+class PivotDeepScanResponse(BaseModel):
+    search_id: str
+    handle: str
+    status: str
+    stream_from_seq: int
 
 
 class GoogleReview(BaseModel):
@@ -96,6 +329,99 @@ class ExperienceEntry(BaseModel):
     company: str
     role: Optional[str] = None
     date_range: Optional[str] = None
+    description: Optional[str] = None
+
+
+class EducationEntry(BaseModel):
+    school: str
+    degree: Optional[str] = None
+    field_of_study: Optional[str] = None
+    start_year: Optional[str] = None
+    end_year: Optional[str] = None
+
+
+class ProfessionalProfile(BaseModel):
+    full_name: Optional[str] = None
+    headline: Optional[str] = None
+    summary: Optional[str] = None
+    current_company: Optional[str] = None
+    current_company_domain: Optional[str] = None
+    current_role: Optional[str] = None
+    location: Optional[str] = None
+    linkedin_url: Optional[str] = None
+    work_history: List[ExperienceEntry] = Field(default_factory=list)
+    education: List[EducationEntry] = Field(default_factory=list)
+    skills: List[str] = Field(default_factory=list)
+    social_urls: List[str] = Field(default_factory=list)
+    provider: str
+    confidence: ConfidenceLevel = ConfidenceLevel.LOW
+
+
+class WaybackSnapshot(BaseModel):
+    original_url: str
+    archive_url: str
+    timestamp: str
+    category: Optional[str] = None
+
+
+class WaybackResult(BaseModel):
+    target_url: str
+    snapshot_count: int = 0
+    first_capture: Optional[str] = None
+    last_capture: Optional[str] = None
+    notable_urls: List[WaybackSnapshot] = Field(default_factory=list)
+
+
+class CorporateRecord(BaseModel):
+    officer_name: str
+    company_name: str
+    position: Optional[str] = None
+    jurisdiction_code: Optional[str] = None
+    company_number: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    inactive: Optional[bool] = None
+    source_url: Optional[str] = None
+    confidence: ConfidenceLevel = ConfidenceLevel.LOW
+
+
+class SecFilingRecord(BaseModel):
+    form_type: str
+    filed_date: Optional[str] = None
+    entity_name: str
+    cik: Optional[str] = None
+    accession_number: Optional[str] = None
+    filing_url: Optional[str] = None
+    matched_name: str
+
+
+class AcademicWork(BaseModel):
+    title: str
+    publication_year: Optional[int] = None
+    cited_by_count: int = 0
+    doi: Optional[str] = None
+    url: Optional[str] = None
+
+
+class AcademicProfile(BaseModel):
+    openalex_id: str
+    display_name: str
+    orcid: Optional[str] = None
+    works_count: int = 0
+    cited_by_count: int = 0
+    h_index: Optional[int] = None
+    affiliations: List[str] = Field(default_factory=list)
+    top_works: List[AcademicWork] = Field(default_factory=list)
+    profile_url: str
+    confidence: ConfidenceLevel = ConfidenceLevel.LOW
+
+
+class PublicRecordsResult(BaseModel):
+    wayback: List[WaybackResult] = Field(default_factory=list)
+    corporate_records: List[CorporateRecord] = Field(default_factory=list)
+    sec_filings: List[SecFilingRecord] = Field(default_factory=list)
+    academic_profiles: List[AcademicProfile] = Field(default_factory=list)
+    notices: List[str] = Field(default_factory=list)
 
 
 class Experience(BaseModel):
@@ -120,10 +446,20 @@ class DorkResult(BaseModel):
 
 
 class OsintResults(BaseModel):
-    email: str
+    email: str = ""
+    target: str = ""
+    target_type: SearchType = SearchType.EMAIL
     gravatar: Optional[GravatarResult] = None
     github: Optional[GitHubProfile] = None       # GitHub API enrichment
     google_data: Optional[GoogleEcosystem] = None
+    pgp: Optional[PgpResult] = None
+    keybase: Optional[KeybaseResult] = None
+    pivots: List[DiscoveredPivot] = Field(default_factory=list)
+    social_profiles: List[SocialProfile] = Field(default_factory=list)
+    professional: Optional[ProfessionalProfile] = None
+    public_records: Optional[PublicRecordsResult] = None
+    identity_graph: Optional[IdentityGraph] = None
+    phone: Optional[PhoneResult] = None
     experience: Optional[Experience] = None
     breaches: Optional[List[BreachEntry]] = []
     breach_count: int = 0
@@ -158,3 +494,50 @@ class BatchRecord(BaseModel):
     emails: List[str]
     status: str  # pending | processing | completed
     created_at: Optional[datetime] = None
+
+
+class ScanDiffResult(BaseModel):
+    base_search_id: str
+    compare_search_id: str
+    target: str
+    risk_score_before: int = 0
+    risk_score_after: int = 0
+    risk_delta: int = 0
+    added_profiles: List[Dict[str, Any]] = Field(default_factory=list)
+    removed_profiles: List[Dict[str, Any]] = Field(default_factory=list)
+    added_breaches: List[Dict[str, Any]] = Field(default_factory=list)
+    removed_breaches: List[Dict[str, Any]] = Field(default_factory=list)
+    added_pivots: List[Dict[str, Any]] = Field(default_factory=list)
+    added_accounts: List[Dict[str, Any]] = Field(default_factory=list)
+    added_public_records: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class BulkTargetInput(BaseModel):
+    target: str
+    target_type: Optional[str] = "auto"
+
+
+class BulkCreateRequest(BaseModel):
+    targets: List[BulkTargetInput]
+    force_refresh: bool = False
+
+
+class BulkItemStatus(BaseModel):
+    target: str
+    target_type: str
+    status: Literal["queued", "running", "completed", "failed"] = "queued"
+    search_id: Optional[str] = None
+    risk_score: Optional[int] = None
+    verified_profiles_count: int = 0
+    breaches_count: int = 0
+    error: Optional[str] = None
+
+
+class BulkBatchResponse(BaseModel):
+    batch_id: str
+    status: Literal["queued", "processing", "completed", "failed"] = "queued"
+    total: int = 0
+    completed: int = 0
+    failed: int = 0
+    created_at: Optional[str] = None
+    items: List[BulkItemStatus] = Field(default_factory=list)
