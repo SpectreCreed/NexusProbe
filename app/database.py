@@ -26,12 +26,13 @@ _supabase_client = None
 
 
 def get_supabase():
-    """Return a Supabase client (lazy-initialised)."""
+    """Return a Supabase client (lazy-initialised). Prefers service_role_key for backend writes."""
     global _supabase_client
     if _supabase_client is None and settings.has_supabase:
         try:
             from supabase import create_client
-            _supabase_client = create_client(settings.supabase_url, settings.supabase_key)
+            key = settings.supabase_service_role_key or settings.supabase_key
+            _supabase_client = create_client(settings.supabase_url, key)
         except Exception as exc:
             print(f"[DB] Supabase init failed: {exc}. Using in-memory store.")
     return _supabase_client
@@ -86,6 +87,10 @@ def update_search(search_id: str, **kwargs) -> Optional[Dict]:
             resp = client.table("searches").update(kwargs).eq("id", search_id).execute()
             if resp.data:
                 return resp.data[0]
+            print(
+                f"[DB] update_search returned 0 rows for {search_id} "
+                "(check Supabase RLS UPDATE policy or SUPABASE_SERVICE_ROLE_KEY)."
+            )
         except Exception as exc:
             print(f"[DB] update_search failed: {exc}")
     # Fallback

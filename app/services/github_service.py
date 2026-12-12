@@ -91,10 +91,23 @@ async def fetch_github_profile(
                     return GitHubProfile(found=False)
 
                 items = search_resp.json().get("items", [])
-                if not items:
-                    return GitHubProfile(found=False)
-
-                username = items[0]["login"]
+                if items:
+                    username = items[0]["login"]
+                else:
+                    # Fallback: search public commits authored by this email
+                    commit_resp = await client.get(
+                        f"{_BASE}/search/commits",
+                        params={"q": f"author-email:{query}", "per_page": 5},
+                        headers=_headers(),
+                    )
+                    if commit_resp.status_code == 200:
+                        for c_item in commit_resp.json().get("items", []):
+                            author = c_item.get("author") or {}
+                            if isinstance(author, dict) and author.get("login"):
+                                username = author["login"]
+                                break
+                    if not username:
+                        return GitHubProfile(found=False)
             except Exception as exc:
                 print(f"[GitHub] Search error: {exc}")
                 return GitHubProfile(found=False)

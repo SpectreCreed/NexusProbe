@@ -14,6 +14,7 @@ import asyncio
 import inspect
 import json
 import os
+import time
 import weakref
 from typing import Any, Dict, List, Optional
 
@@ -30,6 +31,7 @@ from app.models import (
     GoogleEcosystem,
     GravatarResult,
     KeybaseResult,
+    ModuleStatus,
     OsintResults,
     PgpResult,
     PhoneResult,
@@ -45,7 +47,8 @@ from app.services.event_bus import event_bus
 from app.services.github_service import fetch_github_profile
 from app.services.google_service import fetch_google_ecosystem
 from app.services.gravatar_service import fetch_gravatar
-from app.services.holehe_service import check_accounts
+from app.services.handle_generator import generate_handle_candidates
+from app.services.holehe_service import check_accounts_with_telemetry
 from app.services.keybase_service import fetch_keybase_profile
 from app.services.maigret_service import (
     MAIGRET_AVAILABLE,
@@ -156,14 +159,73 @@ def is_deep_scan_active(search_id: str, handle: str) -> bool:
     return (search_id, handle.strip().lstrip("@").lower()) in _ACTIVE_DEEP_SCANS
 
 
-async def _run_module(name: str, coro, default, errors: Dict[str, str]):
-    """Run an OSINT module safely, recording any exception into errors."""
+async def _run_module(
+    name: str,
+    coro,
+    default,
+    errors: Dict[str, str],
+    *,
+    wave: int = 1,
+    statuses: Optional[List[ModuleStatus]] = None,
+):
+    """Run an OSINT module safely, recording any exception and optional ModuleStatus."""
+    started = time.perf_counter()
     try:
-        return await coro
+        res = await coro
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        if statuses is not None:
+            items_found = _count_module_items(res)
+            statuses.append(
+                ModuleStatus(
+                    module=name,
+                    wave=wave,
+                    state="ok",
+                    items_found=items_found,
+                    duration_ms=duration_ms,
+                )
+            )
+        return res
+    except asyncio.TimeoutError:
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        errors[name] = "timeout"
+        if statuses is not None:
+            statuses.append(
+                ModuleStatus(
+                    module=name,
+                    wave=wave,
+                    state="timeout",
+                    duration_ms=duration_ms,
+                    detail="Module timed out",
+                )
+            )
+        return default
     except Exception as exc:
+        duration_ms = int((time.perf_counter() - started) * 1000)
         print(f"[Runner] Module '{name}' failed: {exc}")
         errors[name] = str(exc)
+        if statuses is not None:
+            statuses.append(
+                ModuleStatus(
+                    module=name,
+                    wave=wave,
+                    state="error",
+                    duration_ms=duration_ms,
+                    detail=str(exc)[:180],
+                )
+            )
         return default
+
+
+def _count_module_items(res: Any) -> int:
+    if res is None:
+        return 0
+    if isinstance(res, list):
+        return len(res)
+    if isinstance(res, tuple) and res and isinstance(res[0], list):
+        return len(res[0])
+    if hasattr(res, "found"):
+        return 1 if getattr(res, "found") else 0
+    return 0
 
 
 def _extract_pivots(
@@ -199,10 +261,14 @@ def _extract_pivots(
 
     if target_type == SearchType.EMAIL:
         _add("email", query.lower(), "input.email", ConfidenceLevel.HIGH)
-        local_part, _, domain = query.partition("@")
-        base_local = local_part.split("+", 1)[0].strip().lower()
-        if len(base_local) >= 4 and base_local not in _GENERIC_USERNAMES:
-            _add("username", base_local, "email.local_part", ConfidenceLevel.MEDIUM)
+        _, _, domain = query.partition("@")
+        known_name = (
+            (gravatar_result.display_name if gravatar_result and gravatar_result.found else None)
+            or (github_result.name if github_result and github_result.found else None)
+            or (pgp_result.names[0] if pgp_result and pgp_result.found and pgp_result.names else None)
+        )
+        for cand in generate_handle_candidates(query, display_name=known_name, max_candidates=4):
+            _add("username", cand.handle, cand.source, ConfidenceLevel.MEDIUM)
         if domain and domain.lower() not in _FREEMAIL_DOMAINS:
             _add("domain", domain.lower(), "email.domain", ConfidenceLevel.HIGH)
     elif target_type == SearchType.USERNAME:
@@ -274,6 +340,7 @@ def _assemble_results(
     domain_result: Optional[DomainResult] = None,
     dork_results: list = [],
     errors: Dict[str, str] = {},
+    module_statuses: Optional[List[ModuleStatus]] = None,
 ) -> OsintResults:
     profiles: List[Dict[str, Any]] = []
     real_photos: List[Dict[str, str]] = []
@@ -493,6 +560,7 @@ def _assemble_results(
         photos=photos,
         profiles=profiles,
         primary_avatar=primary_avatar,
+        module_statuses=list(module_statuses or []),
     )
     if professional_result:
         sync_experience_from_professional(assembled, professional_result)
@@ -550,6 +618,55 @@ def _extract_phase3_pivots(
     return found
 
 
+def _promote_corroborated_pivots(
+    pivots: list[DiscoveredPivot],
+    *,
+    accounts: list,
+    social_profiles: list[SocialProfile],
+    github_result: Optional[GitHubProfile],
+    keybase_result: Optional[KeybaseResult],
+) -> tuple[list[DiscoveredPivot], list[DiscoveredPivot]]:
+    """
+    Promote MEDIUM username pivots to HIGH when corroborated by:
+      1) Holehe email registration overlap on the same platform, OR
+      2) >= 2 Wave 2 platforms finding the handle with profile metadata, OR
+      3) High-entropy handle (len >= 8 with digits) + rich metadata on >= 1 platform.
+    Returns (updated_pivots, newly_promoted_pivots).
+    """
+    holehe_platforms = {
+        acc.service.lower().replace(".com", "").replace(".", "")
+        for acc in accounts
+        if getattr(acc, "exists", False) and getattr(acc, "service", None)
+    }
+
+    by_handle: dict[str, list[SocialProfile]] = {}
+    for sp in social_profiles:
+        by_handle.setdefault(sp.username.lower(), []).append(sp)
+
+    newly_promoted: list[DiscoveredPivot] = []
+    for pv in pivots:
+        if pv.pivot_type != "username" or pv.confidence == ConfidenceLevel.HIGH:
+            continue
+        h = pv.value.lower()
+        hits = by_handle.get(h, [])
+        hit_platforms = {sp.platform.lower().replace(".", "") for sp in hits}
+        if github_result and github_result.found and (github_result.username or "").lower() == h:
+            hit_platforms.add("github")
+        if keybase_result and keybase_result.found and (keybase_result.username or "").lower() == h:
+            hit_platforms.add("keybase")
+
+        has_holehe_overlap = bool(holehe_platforms & hit_platforms)
+        rich_hits = [sp for sp in hits if sp.display_name or sp.bio or sp.avatar_url]
+        high_entropy = len(h) >= 8 and any(ch.isdigit() for ch in h)
+
+        if has_holehe_overlap or len(rich_hits) >= 2 or (high_entropy and len(rich_hits) >= 1):
+            pv.confidence = ConfidenceLevel.HIGH
+            pv.source = f"{pv.source}+corroborated"
+            newly_promoted.append(pv)
+
+    return pivots, newly_promoted
+
+
 def _merge_pivots(existing: list[DiscoveredPivot], incoming: list[DiscoveredPivot]) -> list[DiscoveredPivot]:
     rank = {ConfidenceLevel.HIGH: 3, ConfidenceLevel.MEDIUM: 2, ConfidenceLevel.LOW: 1}
     by_key: dict[tuple[str, str], DiscoveredPivot] = {
@@ -585,6 +702,7 @@ async def run_osint(
         event_bus.publish(search_id, "stage", {"stage": "wave1_started", "progress": 10})
 
         errors: Dict[str, str] = {}
+        module_statuses: List[ModuleStatus] = []
         query = query.strip()
         email_seed = query.lower() if target_type == SearchType.EMAIL else ""
         domain_name = (
@@ -629,6 +747,7 @@ async def run_osint(
                 domain_result=domain_result,
                 dork_results=dork_results,
                 errors=errors,
+                module_statuses=module_statuses,
             )
             payload = json.loads(assembled.model_dump_json())
             database.update_search(search_id, status=status, results=payload)
@@ -645,19 +764,33 @@ async def run_osint(
                     gravatar_result,
                     (breaches, xon_error),
                     domain_result,
-                    accounts,
+                    (accounts, holehe_stats),
                     github_result,
                     (google_result, google_error),
                     pgp_result,
                 ) = await asyncio.gather(
-                    _run_module("gravatar", fetch_gravatar(email_seed), GravatarResult(found=False), errors),
-                    _run_module("xposedornot", fetch_breaches(email_seed), ([], None), errors),
-                    _run_module("domain", fetch_domain_intel(email_seed), DomainResult(domain=domain_name), errors),
-                    _run_module("holehe", check_accounts(email_seed), [], errors),
-                    _run_module("github", fetch_github_profile(email_seed), GitHubProfile(found=False), errors),
-                    _run_module("google", fetch_google_ecosystem(email_seed), (GoogleEcosystem(found=False), None), errors),
-                    _run_module("pgp", fetch_pgp_profile(email_seed), PgpResult(found=False), errors),
+                    _run_module("gravatar", fetch_gravatar(email_seed), GravatarResult(found=False), errors, wave=1, statuses=module_statuses),
+                    _run_module("xposedornot", fetch_breaches(email_seed), ([], None), errors, wave=1, statuses=module_statuses),
+                    _run_module("domain", fetch_domain_intel(email_seed), DomainResult(domain=domain_name), errors, wave=1, statuses=module_statuses),
+                    _run_module("holehe", check_accounts_with_telemetry(email_seed), ([], {"checked": 0, "found": 0, "rate_limited": 0, "timed_out": 0, "errored": 1}), errors, wave=1, statuses=module_statuses),
+                    _run_module("github", fetch_github_profile(email_seed), GitHubProfile(found=False), errors, wave=1, statuses=module_statuses),
+                    _run_module("google", fetch_google_ecosystem(email_seed), (GoogleEcosystem(found=False), None), errors, wave=1, statuses=module_statuses),
+                    _run_module("pgp", fetch_pgp_profile(email_seed), PgpResult(found=False), errors, wave=1, statuses=module_statuses),
                 )
+                for st in module_statuses:
+                    if st.module == "holehe" and isinstance(holehe_stats, dict):
+                        st.detail = (
+                            f"checked={holehe_stats.get('checked', 0)} "
+                            f"found={holehe_stats.get('found', 0)} "
+                            f"rate_limited={holehe_stats.get('rate_limited', 0)} "
+                            f"timed_out={holehe_stats.get('timed_out', 0)}"
+                        )
+                    elif st.module == "xposedornot" and xon_error:
+                        st.state = "rate_limited" if xon_error == "rate_limited" else "error"
+                        st.detail = str(xon_error)
+                    elif st.module == "google" and google_error:
+                        st.state = "partial"
+                        st.detail = str(google_error)
                 if xon_error:
                     errors["xon"] = str(xon_error)
                 if google_error:
@@ -920,6 +1053,20 @@ async def run_osint(
                     ),
                 )
 
+            pivots, promoted = _promote_corroborated_pivots(
+                pivots,
+                accounts=accounts,
+                social_profiles=social_profiles,
+                github_result=github_result,
+                keybase_result=keybase_result,
+            )
+            if promoted:
+                event_bus.publish(
+                    search_id,
+                    "pivot_discovered",
+                    {"pivots": [p.model_dump(mode="json") for p in pivots]},
+                )
+
             phase3_pivots = _extract_phase3_pivots(professional_result, public_records_result)
             if phase3_pivots:
                 before_keys = {(p.pivot_type, p.value.lower()) for p in pivots}
@@ -938,22 +1085,43 @@ async def run_osint(
             # Wave 3 — Conditional Maigret Broad Scan (HIGH-confidence handles only)
             # ------------------------------------------------------------------
             if target_type == SearchType.USERNAME:
-                auto_handles = [query.lstrip("@")]
+                auto_handles = [(query.lstrip("@"), ConfidenceLevel.HIGH, "maigret.auto")]
             else:
-                auto_handles = [
+                high_handles = [
                     p.value
                     for p in pivots
                     if p.pivot_type == "username" and p.confidence == ConfidenceLevel.HIGH
                 ][: settings.maigret_max_auto_handles]
+                if high_handles:
+                    auto_handles = [(h, ConfidenceLevel.HIGH, "maigret.auto") for h in high_handles]
+                else:
+                    # Fallback: scan top 1 medium-confidence candidate handle (>= 6 chars)
+                    # so email searches without Gravatar/GitHub still run broad discovery.
+                    fallback_handle = next(
+                        (
+                            p.value
+                            for p in pivots
+                            if p.pivot_type == "username"
+                            and p.confidence == ConfidenceLevel.MEDIUM
+                            and len(p.value) >= 6
+                            and p.value.lower() not in _GENERIC_USERNAMES
+                        ),
+                        None,
+                    )
+                    auto_handles = (
+                        [(fallback_handle, ConfidenceLevel.LOW, "maigret.candidate")]
+                        if fallback_handle
+                        else []
+                    )
 
             if auto_handles and settings.maigret_enabled and MAIGRET_AVAILABLE:
                 event_bus.publish(
                     search_id,
                     "stage",
-                    {"stage": "maigret_started", "progress": 80, "handles": auto_handles},
+                    {"stage": "maigret_started", "progress": 80, "handles": [h for h, _, _ in auto_handles]},
                 )
 
-                for handle in auto_handles:
+                for handle, handle_conf, handle_source in auto_handles:
                     async def _on_maigret_batch(batch_profiles, batch_pivots, _h=handle):
                         nonlocal social_profiles, pivots
                         if batch_profiles:
@@ -971,12 +1139,14 @@ async def run_osint(
                         f"maigret:{handle}",
                         scan_username_maigret(
                             handle,
-                            confidence=ConfidenceLevel.HIGH,
-                            source_pivot="maigret.auto",
+                            confidence=handle_conf,
+                            source_pivot=handle_source,
                             on_batch=_on_maigret_batch,
                         ),
                         ([], []),
                         errors,
+                        wave=3,
+                        statuses=module_statuses,
                     )
                     for pv in pivots:
                         if pv.pivot_type == "username" and pv.value.lower() == handle.lower():

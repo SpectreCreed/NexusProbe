@@ -341,7 +341,7 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
     risk, breaches = [], domain, gravatar, github, google_data,
     pgp, keybase, pivots = [], social_profiles = [], dorks = [],
     professional, public_records, identity_graph, phone, errors = {},
-    profiles = [], real_photos = [], accounts = [],
+    profiles = [], real_photos = [], accounts = [], module_statuses = [],
   } = data;
 
   const confidentSocials = social_profiles.filter((sp: any) => sp.bucket !== "possible");
@@ -1851,6 +1851,55 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
               <Card className="border-white/5 bg-white/[0.02]">
                 <CardContent className="p-5 text-xs text-muted-foreground">
                   No low-confidence matches were filtered out for this search.
+                </CardContent>
+              </Card>
+            )}
+          </section>
+
+          <section className="space-y-4">
+            <SectionHeader
+              icon={<Server className="w-5 h-5 text-cyan-400" />}
+              title="Module Execution Telemetry"
+              count={module_statuses.length}
+            />
+            {module_statuses.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {module_statuses.map((ms: any, idx: number) => {
+                  const stateColors: Record<string, string> = {
+                    ok: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+                    partial: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+                    rate_limited: "bg-orange-500/15 text-orange-300 border-orange-500/30",
+                    timeout: "bg-red-500/15 text-red-300 border-red-500/30",
+                    error: "bg-red-500/15 text-red-300 border-red-500/30",
+                    skipped: "bg-white/10 text-muted-foreground border-white/10",
+                  };
+                  return (
+                    <Card key={`${ms.module}-${ms.wave}-${idx}`} className="border-white/5 bg-white/[0.02]">
+                      <CardContent className="p-3.5 space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold truncate">{ms.module}</span>
+                          <Badge className={`text-[10px] border ${stateColors[ms.state] || stateColors.skipped}`}>
+                            {ms.state}
+                          </Badge>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                          <span>Wave {ms.wave} • {ms.items_found ?? 0} items</span>
+                          <span>{ms.duration_ms ?? 0}ms</span>
+                        </div>
+                        {ms.detail && (
+                          <p className="text-[10px] text-muted-foreground/80 truncate" title={ms.detail}>
+                            {ms.detail}
+                          </p>
+                        )}
+                      </CardContent>
+                    </Card>
+                  );
+                })}
+              </div>
+            ) : (
+              <Card className="border-white/5 bg-white/[0.02]">
+                <CardContent className="p-5 text-xs text-muted-foreground">
+                  No module telemetry recorded for this scan.
                 </CardContent>
               </Card>
             )}

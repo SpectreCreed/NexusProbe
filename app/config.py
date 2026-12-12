@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     # Supabase
     supabase_url: str = ""
     supabase_key: str = ""
+    supabase_service_role_key: str = ""
 
 
     # App
@@ -58,12 +59,6 @@ class Settings(BaseSettings):
     openalex_mailto: Optional[str] = None
     public_records_timeout_s: float = 15.0
     wayback_timeout_s: float = 25.0
-
-    # Caching, Rate Limiting & Entity Resolution (Phase 4)
-    redis_url: Optional[str] = None
-    cache_ttl_seconds: int = 86400
-    rate_limit_per_minute: int = 20
-    avatar_match_enabled: bool = True
 
     # Caching, Rate Limiting & Entity Resolution (Phase 4)
     redis_url: Optional[str] = None

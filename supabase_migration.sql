@@ -67,6 +67,11 @@ create policy "Allow reading anonymous searches"
   on public.searches for select
   using (user_id is null);
 
+create policy "Allow anonymous scan updates"
+  on public.searches for update
+  using (user_id is null)
+  with check (user_id is null);
+
 -- Index for performance
 create index if not exists searches_user_id_idx on public.searches(user_id);
 create index if not exists searches_created_at_idx on public.searches(created_at desc);

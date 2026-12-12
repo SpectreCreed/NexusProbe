@@ -19,6 +19,17 @@ _CONCURRENCY = 8
 _USER_AGENT = "NexusProbe/1.0 (OSINT Public Profile Lookup)"
 _TAG_RE = re.compile(r"<[^>]+>")
 _PYPI_NAME_RE = re.compile(r'<h1[^>]*class="author-profile__name"[^>]*>(.*?)</h1>', re.DOTALL)
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_SOFT_404_MARKERS = ("page not found", "404", "sign in", "log in", "just a moment", "access denied")
+
+
+def _is_soft_404_html(html_text: str) -> bool:
+    m = _TITLE_RE.search(html_text[:4096])
+    if not m:
+        return False
+    title = _clean_html(m.group(1)) or ""
+    low = title.lower()
+    return any(marker in low for marker in _SOFT_404_MARKERS)
 
 _FREEMAIL_DOMAINS = {
     "gmail.com",
@@ -252,7 +263,7 @@ async def _check_pypi(
 ) -> Optional[SocialProfile]:
     url = f"https://pypi.org/user/{quote(username)}/"
     resp = await client.get(url, headers={"User-Agent": _USER_AGENT})
-    if resp.status_code != 200:
+    if resp.status_code != 200 or _is_soft_404_html(resp.text):
         return None
     name_match = _PYPI_NAME_RE.search(resp.text)
     display_name = _clean_html(name_match.group(1)) if name_match else username

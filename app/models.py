@@ -241,6 +241,37 @@ class SocialProfile(BaseModel):
     confidence_score: float = 0.0
     match_reasons: List[str] = Field(default_factory=list)
     bucket: Literal["verified", "likely", "possible"] = "possible"
+    verification_tier: Optional[Literal["VERIFIED", "HIGH", "MEDIUM", "UNVERIFIED"]] = None
+    evidence: List["Evidence"] = Field(default_factory=list)
+
+
+class Evidence(BaseModel):
+    source_module: str
+    source_url: Optional[str] = None
+    signal_type: str
+    confidence: float = 0.5
+    observed_at: Optional[str] = None
+
+
+class ModuleStatus(BaseModel):
+    module: str
+    wave: int
+    state: Literal["ok", "partial", "rate_limited", "timeout", "error", "skipped"] = "ok"
+    items_found: int = 0
+    duration_ms: int = 0
+    detail: Optional[str] = None
+
+
+class UnifiedIdentity(BaseModel):
+    display_name: Optional[str] = None
+    primary_avatar: Optional[str] = None
+    location: Optional[str] = None
+    bio: Optional[str] = None
+    company: Optional[str] = None
+    verified_handles: List[str] = Field(default_factory=list)
+    emails: List[str] = Field(default_factory=list)
+    domains: List[str] = Field(default_factory=list)
+    sources: Dict[str, List[str]] = Field(default_factory=dict)
 
 
 class GraphNode(BaseModel):
@@ -475,6 +506,8 @@ class OsintResults(BaseModel):
     photos: List[Dict[str, str]] = []
     profiles: List[Dict[str, Any]] = []
     primary_avatar: Optional[str] = None
+    module_statuses: List[ModuleStatus] = Field(default_factory=list)
+    unified_identity: Optional[UnifiedIdentity] = None
 
 
 

@@ -23,12 +23,14 @@ import httpx
 from app.config import settings
 from app.models import (
     ConfidenceLevel,
+    Evidence,
     GraphEdge,
     GraphNode,
     IdentityGraph,
     OsintResults,
     SearchType,
     SocialProfile,
+    UnifiedIdentity,
 )
 from app.services.cache import get_cache, make_cache_key
 
@@ -76,6 +78,25 @@ _CONF_SCORE = {
     ConfidenceLevel.MEDIUM: 0.6,
     ConfidenceLevel.LOW: 0.3,
 }
+
+
+_PLACEHOLDER_AVATAR_MARKERS = (
+    "d=mp",
+    "d=identicon",
+    "d=mm",
+    "mystery-person",
+    "default_profile",
+    "snoovatar_default",
+    "avatar_default",
+    "identicons/",
+)
+
+
+def _is_placeholder_avatar_url(url: Optional[str]) -> bool:
+    if not url:
+        return True
+    low = url.lower()
+    return any(m in low for m in _PLACEHOLDER_AVATAR_MARKERS)
 
 
 def _norm_url(url: str) -> str:
@@ -212,26 +233,28 @@ async def resolve_entities(
     seed_phashes: list[str] = []
     candidate_phashes: dict[str, str] = {}
     if settings.avatar_match_enabled and IMAGEHASH_AVAILABLE and seed_avatar_urls:
+        clean_seeds = [u for u in seed_avatar_urls if not _is_placeholder_avatar_url(u)]
         cand_urls = list(
             dict.fromkeys(
                 sp.avatar_url
                 for sp in results.social_profiles
-                if sp.avatar_url
+                if sp.avatar_url and not _is_placeholder_avatar_url(sp.avatar_url)
             )
         )
-        all_urls = list(dict.fromkeys([*seed_avatar_urls, *cand_urls]))
-        sem = asyncio.Semaphore(8)
-        async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
-            hashes = await asyncio.gather(
-                *(_fetch_phash(client, sem, u) for u in all_urls),
-                return_exceptions=True,
-            )
-        url_to_hash: dict[str, str] = {}
-        for u, h in zip(all_urls, hashes):
-            if isinstance(h, str) and h:
-                url_to_hash[u] = h
-        seed_phashes = [url_to_hash[u] for u in seed_avatar_urls if u in url_to_hash]
-        candidate_phashes = {u: url_to_hash[u] for u in cand_urls if u in url_to_hash}
+        all_urls = list(dict.fromkeys([*clean_seeds, *cand_urls]))
+        if all_urls:
+            sem = asyncio.Semaphore(8)
+            async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                hashes = await asyncio.gather(
+                    *(_fetch_phash(client, sem, u) for u in all_urls),
+                    return_exceptions=True,
+                )
+            url_to_hash: dict[str, str] = {}
+            for u, h in zip(all_urls, hashes):
+                if isinstance(h, str) and h:
+                    url_to_hash[u] = h
+            seed_phashes = [url_to_hash[u] for u in clean_seeds if u in url_to_hash]
+            candidate_phashes = {u: url_to_hash[u] for u in cand_urls if u in url_to_hash}
 
     # Score each SocialProfile
     for sp in results.social_profiles:
@@ -289,6 +312,25 @@ async def resolve_entities(
         clamped = round(max(0.0, min(1.0, score)), 2)
         sp.confidence_score = clamped
         sp.match_reasons = reasons
+        if clamped >= 0.85:
+            sp.verification_tier = "VERIFIED"
+        elif clamped >= 0.65:
+            sp.verification_tier = "HIGH"
+        elif clamped >= 0.40:
+            sp.verification_tier = "MEDIUM"
+        else:
+            sp.verification_tier = "UNVERIFIED"
+
+        sp.evidence = [
+            Evidence(
+                source_module=sp.source,
+                source_url=sp.url,
+                signal_type=r,
+                confidence=clamped,
+            )
+            for r in reasons
+        ]
+
         if clamped >= 0.75:
             sp.bucket = "verified"
             sp.confidence = ConfidenceLevel.HIGH
@@ -301,7 +343,104 @@ async def resolve_entities(
 
     results.social_profiles.sort(key=lambda p: p.confidence_score, reverse=True)
     results.identity_graph = _build_identity_graph(results, query, search_type)
+    results.unified_identity = _build_unified_identity(results)
     return results
+
+
+def _build_unified_identity(results: OsintResults) -> UnifiedIdentity:
+    """Synthesize a single canonical identity view with source attribution."""
+    sources: dict[str, list[str]] = {}
+
+    def _add_source(field: str, src: str) -> None:
+        lst = sources.setdefault(field, [])
+        if src not in lst:
+            lst.append(src)
+
+    display_name: Optional[str] = None
+    location: Optional[str] = None
+    bio: Optional[str] = None
+    company: Optional[str] = None
+
+    if results.gravatar and results.gravatar.found:
+        if results.gravatar.display_name:
+            display_name = display_name or results.gravatar.display_name
+            _add_source("display_name", "Gravatar")
+        if results.gravatar.location:
+            location = location or results.gravatar.location
+            _add_source("location", "Gravatar")
+        if results.gravatar.about_me:
+            bio = bio or results.gravatar.about_me
+            _add_source("bio", "Gravatar")
+
+    if results.github and results.github.found:
+        if results.github.name:
+            display_name = display_name or results.github.name
+            _add_source("display_name", "GitHub")
+        if results.github.location:
+            location = location or results.github.location
+            _add_source("location", "GitHub")
+        if results.github.bio:
+            bio = bio or results.github.bio
+            _add_source("bio", "GitHub")
+        if results.github.company:
+            company = company or results.github.company
+            _add_source("company", "GitHub")
+
+    if results.professional:
+        if results.professional.full_name:
+            display_name = display_name or results.professional.full_name
+            _add_source("display_name", results.professional.provider)
+        if results.professional.location:
+            location = location or results.professional.location
+            _add_source("location", results.professional.provider)
+        if results.professional.current_company:
+            company = company or results.professional.current_company
+            _add_source("company", results.professional.provider)
+
+    for sp in results.social_profiles:
+        if sp.confidence_score >= 0.40:
+            if sp.display_name and not display_name:
+                display_name = sp.display_name
+            if sp.display_name:
+                _add_source("display_name", sp.platform)
+            if sp.location:
+                location = location or sp.location
+                _add_source("location", sp.platform)
+            if sp.bio and not bio:
+                bio = sp.bio
+            if sp.bio:
+                _add_source("bio", sp.platform)
+
+    verified_handles = list(
+        dict.fromkeys(
+            p.value
+            for p in results.pivots
+            if p.pivot_type == "username" and p.confidence == ConfidenceLevel.HIGH
+        )
+    )
+    emails = list(
+        dict.fromkeys(
+            [e for e in [results.email] if e]
+            + [p.value for p in results.pivots if p.pivot_type == "email"]
+        )
+    )
+    domains = list(
+        dict.fromkeys(
+            p.value for p in results.pivots if p.pivot_type == "domain"
+        )
+    )
+
+    return UnifiedIdentity(
+        display_name=display_name,
+        primary_avatar=results.primary_avatar,
+        location=location,
+        bio=bio,
+        company=company,
+        verified_handles=verified_handles,
+        emails=emails,
+        domains=domains,
+        sources=sources,
+    )
 
 
 def _build_identity_graph(
