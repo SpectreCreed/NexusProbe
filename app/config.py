@@ -66,6 +66,14 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 20
     avatar_match_enabled: bool = True
 
+    # Frontend consolidation & legacy Jinja2 flag (Phase A)
+    enable_legacy_templates: bool = True
+    frontend_url: str = "http://localhost:3000"
+
+    # Geo & Spatio-Temporal Viz (Phase B)
+    enable_nominatim_geocode: bool = True
+    geoip_mmdb_path: Optional[str] = None
+
     # CORS (comma-separated origins)
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 

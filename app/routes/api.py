@@ -42,6 +42,12 @@ from app.models import (
     BulkBatchResponse,
     BulkCreateRequest,
     BulkTargetInput,
+    CaseAttachSearchRequest,
+    CaseCreate,
+    CaseNoteCreate,
+    CaseNoteUpdate,
+    CaseUpdate,
+    GraphPivotRequest,
     OptOutRequest,
     OptOutResponse,
     OsintResults,
@@ -57,12 +63,21 @@ from app.services.bulk_service import (
     get_bulk_batch,
     run_bulk_batch,
 )
+from app.services.case_service import build_case_dossier, merge_case_graphs
 from app.services.diff_service import compute_scan_diff
 from app.services.event_bus import event_bus
+from app.services.geo_service import extract_search_geo, merge_case_geo
 from app.services.optout import add_optout, is_opted_out, remove_optout
 from app.services.osint_runner import is_deep_scan_active, run_osint, run_pivot_deep_scan
+from app.services.pivot_guard import record_pivot_in_search, validate_pivot_request
+from app.services.timeline_service import (
+    extract_search_timeline,
+    merge_case_timelines,
+    summarize_timeline,
+)
 from app.utils.auth import extract_user_id, verify_search_access
 from app.utils.rate_limit import enforce_rate_limit
+from app.worker import enqueue_background_job
 
 router = APIRouter(prefix="/api/v1", tags=["mobile-api"])
 
@@ -488,6 +503,91 @@ async def api_search_diff(
     return JSONResponse(diff.model_dump(mode="json"))
 
 
+@router.get("/diff", summary="Compare two scans by query parameters")
+async def api_diff_query(
+    base_id: str,
+    compare_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    """Compare `base_id` (older) against `compare_id` (newer) using diff_service."""
+    user_id = _extract_user(request, authorization)
+    older_rec = verify_search_access(database.get_search(base_id), user_id)
+    newer_rec = verify_search_access(database.get_search(compare_id), user_id)
+    older_res = OsintResults(**(older_rec.get("results") or {}))
+    newer_res = OsintResults(**(newer_rec.get("results") or {}))
+    diff = compute_scan_diff(older_res, newer_res, older_rec["id"], newer_rec["id"])
+    return JSONResponse(diff.model_dump(mode="json"))
+
+
+@router.get("/search/quick-index", summary="Lightweight recent searches index for Command Palette")
+async def api_search_quick_index(
+    request: Request,
+    limit: int = Query(25, ge=1, le=100),
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    rows = (
+        database.get_user_searches(user_id, limit=limit)
+        if user_id
+        else database.get_all_searches(limit=limit)
+    )
+    items = [
+        {
+            "id": r.get("id"),
+            "target": r.get("email") or r.get("target") or "",
+            "status": r.get("status"),
+            "created_at": r.get("created_at"),
+        }
+        for r in rows
+    ]
+    return _ok({"items": items})
+
+
+@router.get("/jobs", summary="List background jobs")
+async def api_list_jobs(
+    request: Request,
+    limit: int = Query(50, ge=1, le=100),
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    jobs = await database.list_background_jobs(user_id=user_id, limit=limit)
+    return _ok({"jobs": jobs})
+
+
+@router.get("/jobs/{job_id}", summary="Get a single background job")
+async def api_get_job(
+    job_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    job = await database.get_background_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if job.get("user_id") and user_id and job.get("user_id") != user_id:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    return _ok({"job": job})
+
+
+@router.post("/jobs/{job_id}/cancel", summary="Cancel a queued/running background job")
+async def api_cancel_job(
+    job_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    job = await database.get_background_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if job.get("user_id") and user_id and job.get("user_id") != user_id:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    if job.get("status") in ("completed", "failed", "cancelled"):
+        return _ok({"job": job}, message="Job already in terminal state.")
+    updated = await database.update_background_job(job_id, status="cancelled")
+    return _ok({"job": updated}, message="Job cancelled.")
+
+
 # ---------------------------------------------------------------------------
 # Bulk JSON API endpoints (Phase 5)
 # ---------------------------------------------------------------------------
@@ -530,7 +630,12 @@ async def api_bulk_create(
         return _error("No targets provided for bulk scan.", status_code=400)
 
     batch = create_bulk_batch(targets, user_id=user_id, force_refresh=force_refresh)
-    asyncio.create_task(run_bulk_batch(batch.batch_id))
+    await enqueue_background_job(
+        "bulk_scan",
+        user_id=user_id,
+        payload={"batch_id": batch.batch_id},
+        progress_total=len(targets),
+    )
     return JSONResponse(batch.model_dump(mode="json"), status_code=202)
 
 
@@ -758,3 +863,317 @@ async def api_bulk_status(batch_id: str):
         "progress_pct": int((completed + failed) / total * 100) if total else 0,
         "searches": statuses,
     })
+
+
+# ---------------------------------------------------------------------------
+# Phase B: Cases, Case Notes, Graph Pivot, Timeline & Geo Endpoints
+# ---------------------------------------------------------------------------
+
+@router.post("/cases", status_code=201, summary="Create an analyst case workspace")
+async def api_create_case(
+    body: CaseCreate,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    case = database.create_case(user_id, body.model_dump())
+    return JSONResponse({"success": True, "message": "Case created.", "case": case}, status_code=201)
+
+
+@router.get("/cases", summary="List analyst cases")
+async def api_list_cases(
+    request: Request,
+    status: Optional[str] = Query(None),
+    q: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    cases = database.list_cases(user_id, status=status, q=q)
+    return _ok({"cases": cases, "total": len(cases)})
+
+
+@router.get("/cases/{case_id}", summary="Get case details, linked searches, and notes")
+async def api_get_case(
+    case_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    case = database.get_case(case_id, user_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found.")
+    searches = database.get_case_searches(case_id, user_id)
+    notes = database.list_case_notes(case_id, user_id)
+    return _ok({"case": case, "searches": searches, "notes": notes})
+
+
+@router.patch("/cases/{case_id}", summary="Update case metadata")
+async def api_update_case(
+    case_id: str,
+    body: CaseUpdate,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    updated = database.update_case(case_id, user_id, body.model_dump(exclude_none=True))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Case not found.")
+    return _ok({"case": updated})
+
+
+@router.delete("/cases/{case_id}", summary="Delete a case workspace")
+async def api_delete_case(
+    case_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    if not database.delete_case(case_id, user_id):
+        raise HTTPException(status_code=404, detail="Case not found.")
+    return _ok({"deleted": True, "case_id": case_id})
+
+
+@router.post("/cases/{case_id}/searches", summary="Attach a search to a case")
+async def api_attach_search_to_case(
+    case_id: str,
+    body: CaseAttachSearchRequest,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    verify_search_access(database.get_search(body.search_id), user_id)
+    link = database.attach_search_to_case(case_id, body.search_id, user_id, notes=body.notes)
+    if not link:
+        raise HTTPException(status_code=404, detail="Case not found.")
+    return _ok({"attached": True, "case_id": case_id, "search_id": body.search_id})
+
+
+@router.delete("/cases/{case_id}/searches/{search_id}", summary="Detach a search from a case")
+async def api_detach_search_from_case(
+    case_id: str,
+    search_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    if not database.detach_search_from_case(case_id, search_id, user_id):
+        raise HTTPException(status_code=404, detail="Case or link not found.")
+    return _ok({"detached": True, "case_id": case_id, "search_id": search_id})
+
+
+@router.get("/cases/{case_id}/notes", summary="List case analyst notes")
+async def api_list_case_notes(
+    case_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    if not database.get_case(case_id, user_id):
+        raise HTTPException(status_code=404, detail="Case not found.")
+    notes = database.list_case_notes(case_id, user_id)
+    return _ok({"notes": notes})
+
+
+@router.post("/cases/{case_id}/notes", status_code=201, summary="Create a case note")
+async def api_create_case_note(
+    case_id: str,
+    body: CaseNoteCreate,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    note = database.create_case_note(case_id, user_id, body.model_dump())
+    if not note:
+        raise HTTPException(status_code=404, detail="Case not found.")
+    return JSONResponse({"success": True, "message": "Note created.", "note": note}, status_code=201)
+
+
+@router.patch("/cases/{case_id}/notes/{note_id}", summary="Update a case note")
+async def api_update_case_note(
+    case_id: str,
+    note_id: str,
+    body: CaseNoteUpdate,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    note = database.update_case_note(case_id, note_id, user_id, body.model_dump(exclude_none=True))
+    if not note:
+        raise HTTPException(status_code=404, detail="Case or note not found.")
+    return _ok({"note": note})
+
+
+@router.delete("/cases/{case_id}/notes/{note_id}", summary="Delete a case note")
+async def api_delete_case_note(
+    case_id: str,
+    note_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    if not database.delete_case_note(case_id, note_id, user_id):
+        raise HTTPException(status_code=404, detail="Case or note not found.")
+    return _ok({"deleted": True, "note_id": note_id})
+
+
+@router.get("/cases/{case_id}/graph", summary="Get merged identity graph across all searches in a case")
+async def api_case_graph(
+    case_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    if not database.get_case(case_id, user_id):
+        raise HTTPException(status_code=404, detail="Case not found.")
+    searches = database.get_case_searches(case_id, user_id)
+    graph = merge_case_graphs(searches)
+    return _ok({"graph": graph})
+
+
+@router.get("/cases/{case_id}/timeline", summary="Get merged chronological timeline for a case")
+async def api_case_timeline(
+    case_id: str,
+    request: Request,
+    category: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    if not database.get_case(case_id, user_id):
+        raise HTTPException(status_code=404, detail="Case not found.")
+    searches = database.get_case_searches(case_id, user_id)
+    tl = merge_case_timelines(searches)
+    events = tl["events"]
+    if category and category != "all":
+        events = [e for e in events if e["category"] == category]
+    if severity and severity != "all":
+        events = [e for e in events if e["severity"] == severity]
+    return _ok({"events": events, "stats": summarize_timeline(events)})
+
+
+@router.get("/cases/{case_id}/geo", summary="Get merged geo & infrastructure points for a case")
+async def api_case_geo(
+    case_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    if not database.get_case(case_id, user_id):
+        raise HTTPException(status_code=404, detail="Case not found.")
+    searches = database.get_case_searches(case_id, user_id)
+    geo = await merge_case_geo(searches)
+    return _ok(geo)
+
+
+@router.get("/cases/{case_id}/export", summary="Export combined Case Dossier JSON")
+async def api_case_export(
+    case_id: str,
+    request: Request,
+    format: str = Query("download"),
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    dossier = await build_case_dossier(case_id, user_id)
+    if not dossier:
+        raise HTTPException(status_code=404, detail="Case not found.")
+    if format == "envelope":
+        return _ok({"dossier": dossier})
+    return JSONResponse(
+        content=dossier,
+        headers={
+            "Content-Disposition": f'attachment; filename="nexusprobe-case-{case_id[:8]}.json"'
+        },
+    )
+
+
+@router.post("/search/{search_id}/graph-pivot", status_code=202, summary="Trigger live graph node pivot & scan")
+async def api_graph_pivot(
+    search_id: str,
+    body: GraphPivotRequest,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    rec = verify_search_access(database.get_search(search_id), user_id)
+    canon_key = validate_pivot_request(
+        rec,
+        node_id=body.node_id,
+        node_type=body.node_type,
+        value=body.value,
+        depth=body.depth,
+    )
+    job = await enqueue_background_job(
+        "graph_pivot",
+        user_id=user_id,
+        payload={
+            "search_id": search_id,
+            "node_id": body.node_id,
+            "node_type": body.node_type,
+            "value": body.value,
+            "depth": body.depth,
+        },
+        progress_total=1,
+    )
+    record_pivot_in_search(
+        search_id,
+        canon_key=canon_key,
+        node_id=body.node_id,
+        depth=body.depth,
+        job_id=job["id"],
+    )
+    return JSONResponse(
+        {
+            "success": True,
+            "message": "Graph pivot queued.",
+            "job_id": job["id"],
+            "search_id": search_id,
+            "node_id": body.node_id,
+            "pivot_type": body.node_type,
+            "pivot_value": body.value,
+            "depth": body.depth,
+            "status": "queued",
+        },
+        status_code=202,
+    )
+
+
+@router.get("/search/{search_id}/timeline", summary="Get chronological timeline for a search")
+async def api_search_timeline(
+    search_id: str,
+    request: Request,
+    category: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    rec = verify_search_access(database.get_search(search_id), user_id)
+    events = extract_search_timeline(rec)
+    if category and category != "all":
+        events = [e for e in events if e["category"] == category]
+    if severity and severity != "all":
+        events = [e for e in events if e["severity"] == severity]
+    return _ok({"events": events, "stats": summarize_timeline(events)})
+
+
+@router.get("/search/{search_id}/geo", summary="Get geo & infrastructure points for a search")
+async def api_search_geo(
+    search_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    rec = verify_search_access(database.get_search(search_id), user_id)
+    geo = await extract_search_geo(rec)
+    return _ok(geo)
+
+
+@router.get("/search/{search_id}/cases", summary="List cases linked to a search")
+async def api_search_cases(
+    search_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    verify_search_access(database.get_search(search_id), user_id)
+    cases = database.get_cases_for_search(search_id, user_id)
+    return _ok({"cases": cases})

@@ -9,6 +9,7 @@ import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
@@ -68,11 +69,28 @@ app.add_middleware(
 static_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static")
 app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
-# Web routes (HTML / HTMX)
-app.include_router(search.router)
-app.include_router(auth.router)
-app.include_router(reports.router)
-app.include_router(bulk.router)  # Phase 2: bulk CSV scan
+# Web routes (legacy HTML / HTMX — gated by ENABLE_LEGACY_TEMPLATES)
+if settings.enable_legacy_templates:
+    app.include_router(search.router)
+    app.include_router(auth.router)
+    app.include_router(reports.router)
+    app.include_router(bulk.router)  # Phase 2: bulk CSV scan
+else:
+    @app.get("/", include_in_schema=False)
+    async def _redirect_to_frontend():
+        return RedirectResponse(url=settings.frontend_url, status_code=307)
 
-# Mobile JSON API (Flutter app)
+
+@app.get("/health", tags=["system"])
+async def health_check():
+    """Lightweight health check endpoint."""
+    return {
+        "status": "ok",
+        "redis_configured": bool(settings.redis_url),
+        "supabase_configured": settings.has_supabase,
+        "legacy_templates": settings.enable_legacy_templates,
+    }
+
+
+# JSON API (Next.js frontend & Flutter mobile app)
 app.include_router(mobile_api.router)

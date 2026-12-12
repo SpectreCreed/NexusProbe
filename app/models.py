@@ -574,3 +574,147 @@ class BulkBatchResponse(BaseModel):
     failed: int = 0
     created_at: Optional[str] = None
     items: List[BulkItemStatus] = Field(default_factory=list)
+
+
+class ModuleProgressEvent(BaseModel):
+    """Phase A: Per-module live progress telemetry streamed over SSE."""
+    search_id: str
+    module: str
+    status: Literal["queued", "running", "completed", "error", "rate_limited", "skipped"]
+    duration_ms: Optional[int] = None
+    findings_count: int = 0
+    error_code: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Phase B: Cases, Notes, Graph Pivots, Timeline & Geo Models
+# ---------------------------------------------------------------------------
+
+CaseStatus = Literal["open", "in_progress", "closed", "archived"]
+CasePriority = Literal["low", "medium", "high", "critical"]
+
+
+class CaseCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    description: str = ""
+    status: CaseStatus = "open"
+    priority: CasePriority = "medium"
+    tags: List[str] = Field(default_factory=list)
+
+
+class CaseUpdate(BaseModel):
+    title: Optional[str] = Field(None, min_length=1, max_length=200)
+    description: Optional[str] = None
+    status: Optional[CaseStatus] = None
+    priority: Optional[CasePriority] = None
+    tags: Optional[List[str]] = None
+
+
+class CaseAttachSearchRequest(BaseModel):
+    search_id: str
+    notes: str = ""
+
+
+class CaseNoteCreate(BaseModel):
+    title: str = Field("Analyst Note", max_length=200)
+    content: str = Field("", max_length=50000)
+    pinned: bool = False
+
+
+class CaseNoteUpdate(BaseModel):
+    title: Optional[str] = Field(None, max_length=200)
+    content: Optional[str] = Field(None, max_length=50000)
+    pinned: Optional[bool] = None
+
+
+class CaseNote(BaseModel):
+    id: str
+    case_id: str
+    user_id: Optional[str] = None
+    title: str
+    content: str
+    pinned: bool = False
+    created_at: str
+    updated_at: str
+
+
+class CaseSummary(BaseModel):
+    id: str
+    title: str
+    description: str = ""
+    status: CaseStatus = "open"
+    priority: CasePriority = "medium"
+    tags: List[str] = Field(default_factory=list)
+    search_count: int = 0
+    note_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class GraphPivotRequest(BaseModel):
+    node_id: str
+    node_type: Literal[
+        "email", "username", "domain", "ip", "phone", "person", "organization", "wallet", "account",
+        "seed", "pivot", "social", "professional", "academic", "corporate",
+    ]
+    value: str = Field(..., min_length=1, max_length=320)
+    depth: int = Field(1, ge=1, le=2)
+
+
+class GraphPivotResponse(BaseModel):
+    job_id: str
+    search_id: str
+    node_id: str
+    pivot_type: str
+    pivot_value: str
+    depth: int
+    status: str
+
+
+TimelineCategory = Literal[
+    "domain", "breach", "code", "archive", "academic", "corporate", "filing", "social", "other"
+]
+TimelineSeverity = Literal["info", "low", "medium", "high", "critical"]
+
+
+class TimelineEvent(BaseModel):
+    id: str
+    timestamp: str
+    date_display: str
+    date_precision: Literal["year", "month", "day", "exact"]
+    title: str
+    description: str = ""
+    category: TimelineCategory
+    severity: TimelineSeverity = "info"
+    source_module: str
+    source_url: Optional[str] = None
+    entity_label: Optional[str] = None
+    search_id: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class GeoPoint(BaseModel):
+    id: str
+    label: str
+    category: Literal[
+        "ip_infra", "domain_registrant", "profile_location", "phone_region", "corporate_hq", "other"
+    ]
+    latitude: float
+    longitude: float
+    country_code: Optional[str] = None
+    region: Optional[str] = None
+    city: Optional[str] = None
+    precision: Literal["country", "region", "city", "exact"] = "city"
+    confidence: float = 0.7
+    source_module: str
+    entity_id: Optional[str] = None
+    search_id: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class GeoArc(BaseModel):
+    id: str
+    source_point_id: str
+    target_point_id: str
+    relationship: str
+    confidence: float = 0.6

@@ -18,6 +18,7 @@ imagehash>=4.3.1
 Pillow>=10.0.0
 rapidfuzz>=3.6.0
 redis>=5.0.0
+arq>=0.26.0
 phonenumbers>=8.13.0
 pytest>=8.0.0
 pytest-asyncio>=0.23.0

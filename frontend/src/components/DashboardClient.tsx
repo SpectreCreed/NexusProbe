@@ -5,6 +5,12 @@ import { useRouter } from "next/navigation";
 import { apiFetch } from "@/lib/api";
 import { streamSearchEvents } from "@/lib/sse";
 import IdentityGraph from "@/components/IdentityGraph";
+import ModuleProgressMatrix from "@/components/scan/ModuleProgressMatrix";
+import ResultFilterBar from "@/components/scan/ResultFilterBar";
+import TimelineView from "@/components/viz/TimelineView";
+import GeoInfraMap from "@/components/viz/GeoInfraMap";
+import AttachSearchModal from "@/components/cases/AttachSearchModal";
+import { useWorkspaceStore, ModuleProgressItem } from "@/store/useWorkspaceStore";
 import { Loader } from "@/components/motion/loader";
 import { toast } from "sonner";
 import {
@@ -14,7 +20,7 @@ import {
   CheckCircle2, Server, Lock, Database, ChevronRight, Eye,
   GitBranch, KeyRound, Sparkles, Search, Briefcase, GraduationCap,
   Archive, FileText, Network, Download, Printer, FileWarning,
-  Phone, RefreshCw, GitCompare,
+  Phone, RefreshCw, GitCompare, Clock, FolderPlus,
 } from "lucide-react";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import {
@@ -162,7 +168,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
   const [progress, setProgress] = useState<number>(0);
   const [streaming, setStreaming] = useState<boolean>(false);
   const [deepScanningHandles, setDeepScanningHandles] = useState<Record<string, boolean>>({});
-  const [activeTab, setActiveTab] = useState<"dossier" | "graph" | "evidence">("dossier");
+  const [activeTab, setActiveTab] = useState<"dossier" | "graph" | "timeline" | "geo" | "evidence">("dossier");
+  const [addToCaseOpen, setAddToCaseOpen] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [diffResult, setDiffResult] = useState<any | null>(null);
   const deepScanAbortRef = useRef<AbortController | null>(null);
@@ -260,6 +267,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
             setEmail(ev.data.target || ev.data.email);
           }
           setStatus((prev) => (prev === "completed" ? "completed" : "processing"));
+        } else if (ev.event === "module_progress" && ev.data?.module) {
+          useWorkspaceStore.getState().upsertModuleProgress(searchId, ev.data);
         } else if (ev.event === "pivot_discovered" && Array.isArray(ev.data?.pivots)) {
           setData((prev: any) => {
             if (!prev) return prev;
@@ -346,8 +355,49 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
     profiles = [], real_photos = [], accounts = [], module_statuses = [],
   } = data;
 
-  const confidentSocials = social_profiles.filter((sp: any) => sp.bucket !== "possible");
-  const possibleSocials = social_profiles.filter((sp: any) => sp.bucket === "possible");
+  const {
+    resultQuery,
+    resultCategory,
+    confidenceFilter,
+    moduleProgress,
+  } = useWorkspaceStore();
+
+  const liveModules: Record<string, ModuleProgressItem> = {
+    ...(module_statuses || []).reduce((acc: Record<string, ModuleProgressItem>, m: any) => {
+      acc[m.module] = {
+        module: m.module,
+        status: m.state === "ok" ? "completed" : m.state === "timeout" ? "error" : m.state,
+        duration_ms: m.duration_ms,
+        findings_count: m.items_found ?? 0,
+      };
+      return acc;
+    }, {}),
+    ...(moduleProgress[searchId] || {}),
+  };
+
+  const qLower = resultQuery.trim().toLowerCase();
+  const matchesFilterText = (val: any) =>
+    !qLower || JSON.stringify(val).toLowerCase().includes(qLower);
+  const matchesConfidence = (item: any) => {
+    if (confidenceFilter === "all") return true;
+    const conf = (item?.confidence || item?.bucket || "").toString().toLowerCase();
+    return conf === confidenceFilter;
+  };
+
+  const showCategory = (cat: string) => resultCategory === "all" || resultCategory === cat;
+
+  const filteredBreaches = showCategory("breaches")
+    ? breaches.filter((b: any) => matchesFilterText(b))
+    : [];
+  const filteredConfidentSocials = showCategory("profiles")
+    ? social_profiles.filter((sp: any) => sp.bucket !== "possible" && matchesFilterText(sp) && matchesConfidence(sp))
+    : [];
+  const filteredPossibleSocials = showCategory("profiles")
+    ? social_profiles.filter((sp: any) => sp.bucket === "possible" && matchesFilterText(sp) && matchesConfidence(sp))
+    : [];
+
+  const confidentSocials = filteredConfidentSocials;
+  const possibleSocials = filteredPossibleSocials;
   const errorEntries = Object.entries(errors || {});
 
   const handleExportJson = () => {
@@ -596,11 +646,10 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
           <button
             type="button"
             onClick={() => setActiveTab("dossier")}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${
-              activeTab === "dossier"
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "dossier"
                 ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
                 : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
-            }`}
+              }`}
           >
             <Eye className="w-3.5 h-3.5" />
             Dossier
@@ -611,11 +660,10 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
           <button
             type="button"
             onClick={() => setActiveTab("graph")}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${
-              activeTab === "graph"
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "graph"
                 ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
                 : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
-            }`}
+              }`}
           >
             <Network className="w-3.5 h-3.5" />
             Identity Graph
@@ -625,12 +673,33 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab("evidence")}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${
-              activeTab === "evidence"
+            onClick={() => setActiveTab("timeline")}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "timeline"
                 ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
                 : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
-            }`}
+              }`}
+          >
+            <Clock className="w-3.5 h-3.5" />
+            Timeline
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("geo")}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "geo"
+                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+              }`}
+          >
+            <MapPin className="w-3.5 h-3.5" />
+            Geo Map
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("evidence")}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "evidence"
+                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+              }`}
           >
             <FileWarning className="w-3.5 h-3.5" />
             Possible & Raw Evidence
@@ -641,6 +710,9 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => setAddToCaseOpen(true)} className="gap-1.5 text-xs">
+            <FolderPlus className="w-3.5 h-3.5" /> Add to Case
+          </Button>
           <Button variant="outline" size="sm" onClick={handleRescan} disabled={rescanning} className="gap-1.5 text-xs">
             <RefreshCw className={`w-3.5 h-3.5 ${rescanning ? "animate-spin" : ""}`} /> Re-Scan
           </Button>
@@ -699,1114 +771,1138 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
         </Card>
       )}
 
+      <ModuleProgressMatrix
+        modules={liveModules}
+        isScanning={streaming || status === "processing"}
+      />
+
       {activeTab === "dossier" && (
         <>
+          <ResultFilterBar />
 
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* PROFILE PHOTOS GRID — Only real person photos                       */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {real_photos.length > 0 && (
-        <section className="space-y-4">
-          <SectionHeader icon={<Eye className="w-5 h-5" />} title="Profile Photos" />
-          <div className="flex flex-wrap gap-5">
-            {real_photos.map((av: any, idx: number) => {
-              const isHttp = typeof av.url === "string" && /^https?:\/\//i.test(av.url);
-              return (
-                <div key={idx} className="flex flex-col items-center gap-2">
-                  <div className="relative group">
-                    <div className="w-20 h-20 rounded-2xl overflow-hidden border-2 border-white/10 shadow-lg group-hover:border-indigo-500/50 transition-all duration-200 group-hover:scale-105">
-                      <img
-                        src={av.url}
-                        alt={av.platform}
-                        className="w-full h-full object-cover"
-                        onError={(e) => {
-                          (e.currentTarget as HTMLImageElement).src = `https://ui-avatars.com/api/?name=${encodeURIComponent(av.platform)}&background=1f2937&color=6b7280&size=80`;
-                        }}
-                      />
-                    </div>
-                    <Badge className="absolute -bottom-2 left-1/2 -translate-x-1/2 text-[9px] px-1.5 py-0.5 bg-background border border-white/10 whitespace-nowrap">
-                      {av.platform}
-                    </Badge>
-                  </div>
-                  {isHttp && (
-                    <div className="flex items-center gap-1 pt-1 text-[10px] text-muted-foreground print:hidden">
-                      <a
-                        href={`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(av.url)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 hover:text-foreground"
-                        title="Reverse search on Google Lens"
-                      >
-                        Lens
-                      </a>
-                      <a
-                        href={`https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:${encodeURIComponent(av.url)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 hover:text-foreground"
-                        title="Reverse search on Bing Visual"
-                      >
-                        Bing
-                      </a>
-                      <a
-                        href={`https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(av.url)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 hover:text-foreground"
-                        title="Reverse search on Yandex"
-                      >
-                        Yandex
-                      </a>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* PHONE INTELLIGENCE                                                   */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {phone && (
-        <section className="space-y-4">
-          <SectionHeader icon={<Phone className="w-5 h-5 text-emerald-400" />} title="Phone Intelligence" />
-          <Card className="border-white/5 bg-white/[0.03]">
-            <CardContent className="p-6 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4 text-xs">
-              <div>
-                <p className="text-muted-foreground">E.164</p>
-                <p className="font-mono font-semibold text-sm">{phone.e164 || phone.raw}</p>
-              </div>
-              <div>
-                <p className="text-muted-foreground">Status</p>
-                <Badge variant="outline" className={`mt-0.5 text-[10px] ${phone.valid ? "border-emerald-500/30 text-emerald-300" : "border-red-500/30 text-red-300"}`}>
-                  {phone.valid ? "Valid" : "Invalid"}
-                </Badge>
-              </div>
-              <div>
-                <p className="text-muted-foreground">Region</p>
-                <p className="font-semibold">{phone.region || "Unknown"}</p>
-              </div>
-              <div>
-                <p className="text-muted-foreground">Carrier</p>
-                <p className="font-semibold">{phone.carrier || "Unknown"}</p>
-              </div>
-              <div>
-                <p className="text-muted-foreground">Line Type</p>
-                <p className="font-mono font-semibold">{phone.line_type || "UNKNOWN"}</p>
-              </div>
-              {phone.timezones?.length > 0 && (
-                <div className="col-span-full">
-                  <p className="text-muted-foreground">Timezones</p>
-                  <p className="font-mono text-slate-300">{phone.timezones.join(", ")}</p>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </section>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* GITHUB PROFILE CARD                                                 */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {github?.found && (
-        <section className="space-y-4">
-          <SectionHeader icon={<FontAwesomeIcon icon={faGithub} className="w-5 h-5" />} title="GitHub Profile" />
-          <Card className="border-white/5 bg-white/[0.03] overflow-hidden group hover:border-white/10 transition-all">
-            <CardContent className="p-6">
-              <div className="flex flex-col md:flex-row gap-6">
-                {/* Avatar */}
-                {github.avatar_url && (
-                  <a href={github.html_url} target="_blank" rel="noopener noreferrer" className="shrink-0">
-                    <img
-                      src={github.avatar_url}
-                      alt={github.username}
-                      className="w-20 h-20 rounded-2xl border-2 border-white/10 hover:border-indigo-500/50 transition-colors"
-                    />
-                  </a>
-                )}
-                {/* Info */}
-                <div className="flex-1 space-y-3">
-                  <div className="flex items-start justify-between flex-wrap gap-2">
-                    <div>
-                      <h3 className="text-xl font-bold">{github.name || github.username}</h3>
-                      <p className="text-sm font-mono text-muted-foreground">@{github.username}</p>
-                    </div>
-                    {github.html_url && (
-                      <a href={github.html_url} target="_blank" rel="noopener noreferrer"
-                        className={buttonVariants({ variant: "outline", size: "sm", className: "gap-1.5" })}>
-                        View Profile <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                  </div>
-                  {github.bio && <p className="text-sm text-muted-foreground italic">"{github.bio}"</p>}
-
-                  {/* Stat grid */}
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                    {github.followers != null && (
-                      <MiniStat icon={<Users className="w-3.5 h-3.5" />} label="Followers" value={github.followers} />
-                    )}
-                    {github.public_repos != null && (
-                      <MiniStat icon={<Code2 className="w-3.5 h-3.5" />} label="Repos" value={github.public_repos} />
-                    )}
-                    {github.location && (
-                      <MiniStat icon={<MapPin className="w-3.5 h-3.5" />} label="Location" value={github.location} />
-                    )}
-                    {github.company && (
-                      <MiniStat icon={<Building2 className="w-3.5 h-3.5" />} label="Company" value={github.company} />
-                    )}
-                  </div>
-
-                  {/* Extras */}
-                  <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
-                    {github.blog && (
-                      <a href={github.blog.startsWith("http") ? github.blog : `https://${github.blog}`}
-                        target="_blank" rel="noopener noreferrer"
-                        className="flex items-center gap-1 hover:text-indigo-400 transition-colors">
-                        <Link2 className="w-3 h-3" /> {github.blog}
-                      </a>
-                    )}
-                    {github.created_at && (
-                      <span className="flex items-center gap-1">
-                        <Calendar className="w-3 h-3" /> Joined {github.created_at?.slice(0, 10)}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Top Repos */}
-                  {github.top_repos?.length > 0 && (
-                    <div className="space-y-2 pt-1">
-                      <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">Top Repositories</p>
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                        {github.top_repos.map((repo: any) => (
-                          <a key={repo.name} href={repo.url} target="_blank" rel="noopener noreferrer"
-                            className="flex flex-col gap-1 p-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/5 hover:border-indigo-500/30 transition-all text-sm">
-                            <span className="font-semibold truncate">{repo.name}</span>
-                            {repo.description && <span className="text-xs text-muted-foreground line-clamp-2">{repo.description}</span>}
-                            <div className="flex items-center gap-2 mt-auto pt-1 text-xs text-muted-foreground">
-                              {repo.language && <span className="px-1.5 py-0.5 rounded bg-white/5">{repo.language}</span>}
-                              <span className="flex items-center gap-0.5"><Star className="w-3 h-3" />{repo.stars}</span>
-                            </div>
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        </section>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* GOOGLE ECOSYSTEM                                                     */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {google_data?.found && (
-        <section className="space-y-4">
-          <SectionHeader icon={<FontAwesomeIcon icon={faGoogle} className="w-5 h-5" />} title="Google Ecosystem" />
-          <Card className="border-white/5 bg-white/[0.03]">
-            <CardContent className="p-6 space-y-4">
-              <div className="flex items-center gap-4">
-                {google_data.avatar_url && (
-                  <img src={google_data.avatar_url} alt="Google" className="w-14 h-14 rounded-full border-2 border-red-500/20" />
-                )}
-                <div>
-                  <p className="font-semibold">Google Account Detected</p>
-                  {google_data.user_id && (
-                    <p className="text-xs font-mono text-muted-foreground">{google_data.user_id}</p>
-                  )}
-                  <div className="flex gap-2 mt-1">
-                    {google_data.local_guide && (
-                      <Badge className="bg-yellow-500/10 text-yellow-400 border border-yellow-500/30 text-xs">
-                        <Star className="w-3 h-3 mr-1 fill-yellow-400" /> Local Guide
-                      </Badge>
-                    )}
-                  </div>
-                </div>
-              </div>
-              {google_data.active_apps?.length > 0 && (
-                <div>
-                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest mb-2">Active Google Apps</p>
-                  <div className="flex flex-wrap gap-2">
-                    {google_data.active_apps.map((app: string) => (
-                      <Badge key={app} variant="outline" className="text-xs bg-red-500/10 text-red-400 border-red-500/20">{app}</Badge>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {google_data.maps_reviews?.length > 0 && (
-                <div>
-                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest mb-2">Maps Reviews</p>
-                  <div className="space-y-2">
-                    {google_data.maps_reviews.map((rev: any, idx: number) => (
-                      <div key={idx} className="p-3 rounded-xl bg-white/5 text-sm">
-                        <div className="flex items-center justify-between mb-1">
-                          <span className="flex items-center gap-1 font-medium"><MapPin className="w-3 h-3" />{rev.location}</span>
-                          {rev.rating != null && (
-                            <span className="flex items-center gap-1 text-yellow-400"><Star className="w-3 h-3 fill-yellow-400" />{rev.rating}</span>
-                          )}
-                        </div>
-                        {rev.comment && <p className="text-muted-foreground italic text-xs">"{rev.comment}"</p>}
-                        {rev.date && <p className="text-xs text-muted-foreground/60 mt-1">{rev.date}</p>}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {!google_data.active_apps?.length && !google_data.maps_reviews?.length && (
-                <p className="text-sm text-muted-foreground">Google account confirmed. No public Maps or app activity found.</p>
-              )}
-            </CardContent>
-          </Card>
-        </section>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* REGISTERED ACCOUNTS GRID                                            */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      <section className="space-y-4">
-        <SectionHeader
-          icon={<Globe className="w-5 h-5" />}
-          title={`Registered Accounts`}
-          count={profiles.length}
-        />
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {profiles.length > 0 ? (
-            profiles.map((acc: any, index: number) => (
-              <Card
-                key={index}
-                className="group border-white/5 bg-white/[0.03] hover:border-white/10 hover:bg-white/[0.06] transition-all duration-200 overflow-hidden"
-              >
-                <CardHeader className="pb-3 pt-5 px-5">
-                  <div className="flex items-start justify-between">
-                    <div className="flex items-center gap-3">
-                      {/* Avatar / Icon */}
-                      <div className="w-12 h-12 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center text-muted-foreground overflow-hidden shrink-0">
-                        {acc.avatar_url ? (
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* PROFILE PHOTOS GRID — Only real person photos                       */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {real_photos.length > 0 && (
+            <section className="space-y-4">
+              <SectionHeader icon={<Eye className="w-5 h-5" />} title="Profile Photos" />
+              <div className="flex flex-wrap gap-5">
+                {real_photos.map((av: any, idx: number) => {
+                  const isHttp = typeof av.url === "string" && /^https?:\/\//i.test(av.url);
+                  return (
+                    <div key={idx} className="flex flex-col items-center gap-2">
+                      <div className="relative group">
+                        <div className="w-20 h-20 rounded-2xl overflow-hidden border-2 border-white/10 shadow-lg group-hover:border-indigo-500/50 transition-all duration-200 group-hover:scale-105">
                           <img
-                            src={acc.avatar_url}
-                            alt={acc.platform}
+                            src={av.url}
+                            alt={av.platform}
                             className="w-full h-full object-cover"
                             onError={(e) => {
-                              const el = e.currentTarget as HTMLImageElement;
-                              el.style.display = "none";
-                              el.parentElement!.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`;
+                              (e.currentTarget as HTMLImageElement).src = `https://ui-avatars.com/api/?name=${encodeURIComponent(av.platform)}&background=1f2937&color=6b7280&size=80`;
                             }}
                           />
-                        ) : (
-                          getPlatformIcon(acc.platform)
-                        )}
+                        </div>
+                        <Badge className="absolute -bottom-2 left-1/2 -translate-x-1/2 text-[9px] px-1.5 py-0.5 bg-background border border-white/10 whitespace-nowrap">
+                          {av.platform}
+                        </Badge>
                       </div>
-                      <div>
-                        <CardTitle className="text-base leading-tight">{acc.platform}</CardTitle>
-                        {acc.details?.category && (
-                          <p className="text-xs text-muted-foreground capitalize">{acc.details.category}</p>
-                        )}
-                      </div>
-                    </div>
-                    <Badge variant="secondary" className="text-[10px] shrink-0 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                      <CheckCircle2 className="w-2.5 h-2.5 mr-1" />Active
-                    </Badge>
-                  </div>
-                </CardHeader>
-
-                <CardContent className="px-5 pb-5 space-y-3">
-                  {acc.username && (
-                    <div className="text-xs font-mono bg-white/5 px-3 py-1.5 rounded-lg text-muted-foreground">
-                      @{acc.username}
-                    </div>
-                  )}
-
-                  {acc.details && (
-                    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
-                      {acc.details.followers != null && (
-                        <div className="flex items-center gap-1">
-                          <Users className="w-3 h-3" />
-                          <span>{acc.details.followers.toLocaleString()} followers</span>
+                      {isHttp && (
+                        <div className="flex items-center gap-1 pt-1 text-[10px] text-muted-foreground print:hidden">
+                          <a
+                            href={`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(av.url)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 hover:text-foreground"
+                            title="Reverse search on Google Lens"
+                          >
+                            Lens
+                          </a>
+                          <a
+                            href={`https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:${encodeURIComponent(av.url)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 hover:text-foreground"
+                            title="Reverse search on Bing Visual"
+                          >
+                            Bing
+                          </a>
+                          <a
+                            href={`https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(av.url)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 hover:text-foreground"
+                            title="Reverse search on Yandex"
+                          >
+                            Yandex
+                          </a>
                         </div>
-                      )}
-                      {acc.details.company && (
-                        <div className="flex items-center gap-1">
-                          <Building2 className="w-3 h-3" />
-                          <span className="truncate">{acc.details.company}</span>
-                        </div>
-                      )}
-                      {acc.details.location && (
-                        <div className="flex items-center gap-1">
-                          <MapPin className="w-3 h-3" />
-                          <span className="truncate">{acc.details.location}</span>
-                        </div>
-                      )}
-                      {acc.details.public_repos != null && (
-                        <div className="flex items-center gap-1">
-                          <Code2 className="w-3 h-3" />
-                          <span>{acc.details.public_repos} repos</span>
-                        </div>
-                      )}
-                      {acc.details.type && acc.details.type !== "Registered" && (
-                        <div className="col-span-2 text-xs text-indigo-400">{acc.details.type}</div>
                       )}
                     </div>
-                  )}
-
-                  {acc.url && (
-                    <a
-                      href={acc.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className={buttonVariants({ variant: "outline", size: "sm", className: "w-full text-xs gap-1.5 mt-1" })}
-                    >
-                      View Profile <ExternalLink className="w-3 h-3" />
-                    </a>
-                  )}
-                </CardContent>
-              </Card>
-            ))
-          ) : (
-            <Card className="col-span-full border-white/5 bg-white/[0.03]">
-              <CardContent className="p-12 text-center">
-                <Globe className="w-10 h-10 text-muted-foreground/30 mx-auto mb-3" />
-                <p className="text-muted-foreground">No registered accounts found for this email.</p>
-              </CardContent>
-            </Card>
+                  );
+                })}
+              </div>
+            </section>
           )}
-        </div>
-      </section>
 
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* DATA BREACHES                                                        */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      <section className="space-y-4">
-        <SectionHeader
-          icon={<ShieldX className="w-5 h-5 text-red-400" />}
-          title="Data Breaches"
-          count={breachCount}
-          countColor={breachCount > 0 ? "bg-red-500/20 text-red-400" : undefined}
-        />
-        {breaches.length > 0 ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {breaches.map((b: any, idx: number) => (
-              <Card key={idx} className="border-red-500/10 bg-red-500/[0.03] hover:border-red-500/20 transition-all">
-                <CardContent className="p-5 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <p className="font-semibold">{b.name}</p>
-                      {b.domain && <p className="text-xs text-muted-foreground">{b.domain}</p>}
-                    </div>
-                    <div className="text-right shrink-0">
-                      {b.breach_date && (
-                        <Badge variant="outline" className="text-xs border-red-500/20 text-red-400">
-                          {b.breach_date.slice(0, 10)}
-                        </Badge>
-                      )}
-                    </div>
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* PHONE INTELLIGENCE                                                   */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {phone && (
+            <section className="space-y-4">
+              <SectionHeader icon={<Phone className="w-5 h-5 text-emerald-400" />} title="Phone Intelligence" />
+              <Card className="border-white/5 bg-white/[0.03]">
+                <CardContent className="p-6 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4 text-xs">
+                  <div>
+                    <p className="text-muted-foreground">E.164</p>
+                    <p className="font-mono font-semibold text-sm">{phone.e164 || phone.raw}</p>
                   </div>
-                  {b.data_classes?.length > 0 && (
-                    <div className="flex flex-wrap gap-1">
-                      {b.data_classes.map((dc: string) => (
-                        <span key={dc} className="text-[10px] px-2 py-0.5 rounded-full bg-red-500/10 text-red-300 border border-red-500/10">
-                          {dc}
-                        </span>
-                      ))}
+                  <div>
+                    <p className="text-muted-foreground">Status</p>
+                    <Badge variant="outline" className={`mt-0.5 text-[10px] ${phone.valid ? "border-emerald-500/30 text-emerald-300" : "border-red-500/30 text-red-300"}`}>
+                      {phone.valid ? "Valid" : "Invalid"}
+                    </Badge>
+                  </div>
+                  <div>
+                    <p className="text-muted-foreground">Region</p>
+                    <p className="font-semibold">{phone.region || "Unknown"}</p>
+                  </div>
+                  <div>
+                    <p className="text-muted-foreground">Carrier</p>
+                    <p className="font-semibold">{phone.carrier || "Unknown"}</p>
+                  </div>
+                  <div>
+                    <p className="text-muted-foreground">Line Type</p>
+                    <p className="font-mono font-semibold">{phone.line_type || "UNKNOWN"}</p>
+                  </div>
+                  {phone.timezones?.length > 0 && (
+                    <div className="col-span-full">
+                      <p className="text-muted-foreground">Timezones</p>
+                      <p className="font-mono text-slate-300">{phone.timezones.join(", ")}</p>
                     </div>
-                  )}
-                  {b.pwn_count && (
-                    <p className="text-xs text-muted-foreground">
-                      {b.pwn_count.toLocaleString()} accounts affected
-                    </p>
                   )}
                 </CardContent>
               </Card>
-            ))}
-          </div>
-        ) : (
-          <Card className="border-emerald-500/10 bg-emerald-500/[0.03]">
-            <CardContent className="p-6 flex items-center gap-3">
-              <ShieldCheck className="w-8 h-8 text-emerald-400 shrink-0" />
-              <div>
-                <p className="font-semibold text-emerald-400">No Breaches Found</p>
-                <p className="text-sm text-muted-foreground">This email was not found in any known data breaches.</p>
-              </div>
-            </CardContent>
-          </Card>
-        )}
-      </section>
+            </section>
+          )}
 
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* DISCOVERED PIVOTS                                                    */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {pivots.length > 0 && (
-        <section className="space-y-4">
-          <SectionHeader
-            icon={<GitBranch className="w-5 h-5 text-indigo-400" />}
-            title="Discovered Pivots"
-            count={pivots.length}
-            countColor="bg-indigo-500/15 text-indigo-300"
-          />
-          <Card className="border-white/5 bg-white/[0.03]">
-            <CardContent className="p-5 flex flex-wrap gap-2.5">
-              {pivots.map((p: any, idx: number) => {
-                const isClickable = p.pivot_type === "username" || p.pivot_type === "name" || p.pivot_type === "email";
-                const isUsername = p.pivot_type === "username";
-                const isScanning = Boolean(deepScanningHandles[p.value]);
-                const confStyle =
-                  p.confidence === "high"
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                    : p.confidence === "medium"
-                    ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
-                    : "border-white/10 bg-white/5 text-muted-foreground";
-                return (
-                  <div
-                    key={`${p.pivot_type}-${p.value}-${idx}`}
-                    title={`Source: ${p.source} (${p.confidence} confidence)`}
-                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs ${confStyle}`}
-                  >
-                    <span className="uppercase text-[10px] opacity-70 font-semibold">{p.pivot_type}</span>
-                    <span className="font-mono font-semibold">{p.value}</span>
-                    <span className="text-[10px] opacity-60">• {p.source}</span>
-                    {isUsername && (
-                      p.deep_scanned ? (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200 text-[10px] font-semibold">
-                          <CheckCircle2 className="w-3 h-3" /> Deep Scanned
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={isScanning}
-                          onClick={() => handleDeepScanPivot(p.value)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-200 text-[10px] font-semibold transition-colors disabled:opacity-50"
-                        >
-                          {isScanning ? (
-                            <><Loader variant="scramble" size={14} labels={{ scramble: "WAIT" }} className="text-indigo-200" /> Scanning</>
-                          ) : (
-                            "Deep Scan"
-                          )}
-                        </button>
-                      )
-                    )}
-                    {isClickable && (
-                      <button
-                        type="button"
-                        onClick={() => handlePivotSearch(p.value, p.pivot_type)}
-                        title="Open in new search"
-                        className="p-0.5 rounded hover:bg-white/10 transition-colors"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </CardContent>
-          </Card>
-        </section>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* SOCIAL PROFILES (VERIFIED & LIKELY WAVE 2/3 ENRICHMENT)              */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {confidentSocials.length > 0 && (
-        <section className="space-y-4">
-          <SectionHeader
-            icon={<Sparkles className="w-5 h-5 text-cyan-400" />}
-            title="Verified & Likely Social Profiles"
-            count={confidentSocials.length}
-            countColor="bg-cyan-500/15 text-cyan-300"
-          />
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {confidentSocials.map((sp: any) => (
-              <Card key={`${sp.platform}-${sp.url}`} className="border-white/5 bg-white/[0.03] hover:border-cyan-500/30 transition-colors">
-                <CardContent className="p-5 space-y-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      {sp.avatar_url ? (
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* GITHUB PROFILE CARD                                                 */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {github?.found && (
+            <section className="space-y-4">
+              <SectionHeader icon={<FontAwesomeIcon icon={faGithub} className="w-5 h-5" />} title="GitHub Profile" />
+              <Card className="border-white/5 bg-white/[0.03] overflow-hidden group hover:border-white/10 transition-all">
+                <CardContent className="p-6">
+                  <div className="flex flex-col md:flex-row gap-6">
+                    {/* Avatar */}
+                    {github.avatar_url && (
+                      <a href={github.html_url} target="_blank" rel="noopener noreferrer" className="shrink-0">
                         <img
-                          src={sp.avatar_url}
-                          alt={sp.username}
-                          referrerPolicy="no-referrer"
-                          className="w-10 h-10 rounded-full object-cover border border-white/10 shrink-0"
+                          src={github.avatar_url}
+                          alt={github.username}
+                          className="w-20 h-20 rounded-2xl border-2 border-white/10 hover:border-indigo-500/50 transition-colors"
                         />
-                      ) : (
-                        <div className="w-10 h-10 rounded-full bg-white/5 flex items-center justify-center text-cyan-400 shrink-0">
-                          {getPlatformIcon(sp.platform)}
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <p className="font-semibold text-sm truncate">{sp.display_name || sp.username}</p>
-                        <p className="text-xs font-mono text-muted-foreground truncate">
-                          {sp.platform} • @{sp.username}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex flex-col items-end gap-1 shrink-0">
-                      <Badge
-                        variant="outline"
-                        className={`text-[10px] ${
-                          sp.bucket === "verified" || sp.confidence === "high"
-                            ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
-                            : "border-amber-500/30 text-amber-300 bg-amber-500/10"
-                        }`}
-                      >
-                        {sp.bucket ? `${sp.bucket} ${Math.round((sp.confidence_score ?? 0) * 100)}%` : sp.confidence}
-                      </Badge>
-                      <span className="text-[9px] text-muted-foreground uppercase tracking-wider">
-                        {sp.source === "maigret" ? "Maigret" : "Verified API"}
-                      </span>
-                    </div>
-                  </div>
-                  {sp.bio && (
-                    <p className="text-xs text-muted-foreground line-clamp-2">{sp.bio}</p>
-                  )}
-                  {sp.match_reasons?.length > 0 && (
-                    <div className="flex flex-wrap gap-1">
-                      {sp.match_reasons.slice(0, 2).map((reason: string) => (
-                        <span key={reason} className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300/90 border border-emerald-500/15 truncate max-w-[220px]">
-                          {reason}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {sp.extracted_fields && Object.keys(sp.extracted_fields).length > 0 && (
-                    <div className="flex flex-wrap gap-1">
-                      {Object.entries(sp.extracted_fields).slice(0, 3).map(([k, v]) => (
-                        <span key={k} className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-muted-foreground truncate max-w-[160px]">
-                          {k}: {String(v)}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between pt-1 text-xs text-muted-foreground">
-                    <span>
-                      {sp.followers != null ? `${sp.followers.toLocaleString()} followers` : sp.location || ""}
-                    </span>
-                    <a
-                      href={sp.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-cyan-400 hover:underline font-medium"
-                    >
-                      View <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </div>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* PGP & KEYBASE CRYPTOGRAPHIC VERIFICATION                             */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {(pgp?.found || keybase?.found) && (
-        <section className="space-y-4">
-          <SectionHeader
-            icon={<KeyRound className="w-5 h-5 text-emerald-400" />}
-            title="Cryptographic Identity (PGP & Keybase)"
-          />
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {pgp?.found && (
-              <Card className="border-white/5 bg-white/[0.03]">
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm font-semibold flex items-center justify-between">
-                    <span>OpenPGP Keyserver</span>
-                    {pgp.key_url && (
-                      <a href={pgp.key_url} target="_blank" rel="noopener noreferrer" className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1">
-                        Key <ExternalLink className="w-3 h-3" />
                       </a>
                     )}
-                  </CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-2 text-xs">
-                  {pgp.fingerprint && (
-                    <p className="font-mono text-muted-foreground truncate">FP: {pgp.fingerprint}</p>
-                  )}
-                  {pgp.uids?.map((uid: string) => (
-                    <p key={uid} className="font-mono text-slate-200 bg-white/[0.03] px-2.5 py-1 rounded border border-white/5">
-                      {uid}
-                    </p>
-                  ))}
-                </CardContent>
-              </Card>
-            )}
-            {keybase?.found && (
-              <Card className="border-white/5 bg-white/[0.03]">
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm font-semibold flex items-center justify-between">
-                    <span>Keybase (@{keybase.username})</span>
-                    {keybase.profile_url && (
-                      <a href={keybase.profile_url} target="_blank" rel="noopener noreferrer" className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1">
-                        Profile <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                  </CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-2 text-xs">
-                  {keybase.full_name && <p className="font-semibold text-sm">{keybase.full_name}</p>}
-                  {keybase.bio && <p className="text-muted-foreground">{keybase.bio}</p>}
-                  {keybase.proofs?.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {keybase.proofs.map((pr: any, i: number) => (
-                        <a
-                          key={`${pr.proof_type}-${pr.nametag}-${i}`}
-                          href={pr.service_url || keybase.profile_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 hover:brightness-125"
-                        >
-                          <CheckCircle2 className="w-3 h-3" />
-                          {pr.proof_type}: {pr.nametag}
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* WEB MENTIONS & LINKEDIN DORKS                                        */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {dorks.length > 0 && (
-        <section className="space-y-4">
-          <SectionHeader
-            icon={<Search className="w-5 h-5 text-blue-400" />}
-            title="Web Mentions & LinkedIn"
-            count={dorks.length}
-            countColor="bg-blue-500/15 text-blue-300"
-          />
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {dorks.map((d: any, idx: number) => {
-              const isLinkedIn = d.source === "linkedin" || String(d.url || "").includes("linkedin.com");
-              return (
-                <Card
-                  key={`${d.url}-${idx}`}
-                  className={`border-white/5 bg-white/[0.03] ${isLinkedIn ? "border-blue-500/30 bg-blue-500/[0.04]" : ""}`}
-                >
-                  <CardContent className="p-4 space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <a
-                        href={d.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-semibold text-sm text-blue-300 hover:underline line-clamp-1"
-                      >
-                        {d.title}
-                      </a>
-                      <Badge
-                        variant="outline"
-                        className={`text-[10px] shrink-0 ${
-                          isLinkedIn
-                            ? "border-blue-500/40 bg-blue-500/15 text-blue-300"
-                            : "border-white/10 text-muted-foreground"
-                        }`}
-                      >
-                        {isLinkedIn ? "LinkedIn" : d.source || "web"}
-                      </Badge>
-                    </div>
-                    {d.snippet && (
-                      <p className="text-xs text-muted-foreground line-clamp-2">{d.snippet}</p>
-                    )}
-                    <p className="text-[11px] font-mono text-muted-foreground/70 truncate">{d.url}</p>
-                  </CardContent>
-                </Card>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* PROFESSIONAL & LINKEDIN PROFILE                                      */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {professional && (
-        <section className="space-y-4">
-          <SectionHeader
-            icon={<Briefcase className="w-5 h-5 text-sky-400" />}
-            title="Professional & LinkedIn Profile"
-          />
-          <Card className="border-sky-500/20 bg-sky-500/[0.03]">
-            <CardContent className="p-6 space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-xl font-bold">{professional.full_name || displayTarget}</h3>
-                    <Badge variant="outline" className="text-[10px] border-sky-500/30 bg-sky-500/10 text-sky-300 uppercase">
-                      {professional.provider}
-                    </Badge>
-                    <Badge
-                      variant="outline"
-                      className={`text-[10px] ${
-                        professional.confidence === "high"
-                          ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
-                          : professional.confidence === "medium"
-                          ? "border-amber-500/30 text-amber-300 bg-amber-500/10"
-                          : "border-white/10 text-muted-foreground"
-                      }`}
-                    >
-                      {professional.confidence}
-                    </Badge>
-                  </div>
-                  {professional.headline && (
-                    <p className="text-sm text-slate-200">{professional.headline}</p>
-                  )}
-                  <div className="flex flex-wrap gap-3 text-xs text-muted-foreground pt-1">
-                    {(professional.current_role || professional.current_company) && (
-                      <span className="inline-flex items-center gap-1">
-                        <Building2 className="w-3.5 h-3.5 text-sky-400" />
-                        {[professional.current_role, professional.current_company].filter(Boolean).join(" @ ")}
-                        {professional.current_company_domain && (
-                          <span className="font-mono text-sky-300/80">({professional.current_company_domain})</span>
-                        )}
-                      </span>
-                    )}
-                    {professional.location && (
-                      <span className="inline-flex items-center gap-1">
-                        <MapPin className="w-3.5 h-3.5 text-sky-400" />
-                        {professional.location}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                {professional.linkedin_url && (
-                  <a
-                    href={professional.linkedin_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className={buttonVariants({ variant: "outline", size: "sm", className: "gap-1.5 border-sky-500/30 text-sky-300 hover:bg-sky-500/10 shrink-0" })}
-                  >
-                    LinkedIn Profile <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
-                )}
-              </div>
-
-              {professional.summary && (
-                <p className="text-xs text-muted-foreground leading-relaxed border-l-2 border-sky-500/30 pl-3">
-                  {professional.summary}
-                </p>
-              )}
-
-              {professional.work_history?.length > 0 && (
-                <div className="space-y-2">
-                  <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Work History</p>
-                  <div className="space-y-2 border-l border-white/10 pl-4">
-                    {professional.work_history.map((w: any, i: number) => (
-                      <div key={`${w.company}-${i}`} className="text-xs space-y-0.5">
-                        <p className="font-semibold text-slate-200">
-                          {w.role ? `${w.role} — ` : ""}{w.company}
-                        </p>
-                        {w.date_range && <p className="text-muted-foreground font-mono text-[11px]">{w.date_range}</p>}
-                        {w.description && <p className="text-muted-foreground line-clamp-2">{w.description}</p>}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {professional.education?.length > 0 && (
-                <div className="space-y-2">
-                  <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Education</p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {professional.education.map((edu: any, i: number) => (
-                      <div key={`${edu.school}-${i}`} className="flex items-start gap-2 text-xs bg-white/[0.03] p-2.5 rounded-lg border border-white/5">
-                        <GraduationCap className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                    {/* Info */}
+                    <div className="flex-1 space-y-3">
+                      <div className="flex items-start justify-between flex-wrap gap-2">
                         <div>
-                          <p className="font-semibold text-slate-200">{edu.school}</p>
-                          {(edu.degree || edu.field_of_study) && (
-                            <p className="text-muted-foreground">{[edu.degree, edu.field_of_study].filter(Boolean).join(" in ")}</p>
-                          )}
+                          <h3 className="text-xl font-bold">{github.name || github.username}</h3>
+                          <p className="text-sm font-mono text-muted-foreground">@{github.username}</p>
                         </div>
+                        {github.html_url && (
+                          <a href={github.html_url} target="_blank" rel="noopener noreferrer"
+                            className={buttonVariants({ variant: "outline", size: "sm", className: "gap-1.5" })}>
+                            View Profile <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+                      {github.bio && <p className="text-sm text-muted-foreground italic">"{github.bio}"</p>}
 
-              {professional.skills?.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {professional.skills.slice(0, 12).map((sk: string) => (
-                    <span key={sk} className="text-[11px] px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-muted-foreground">
-                      {sk}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </section>
-      )}
+                      {/* Stat grid */}
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                        {github.followers != null && (
+                          <MiniStat icon={<Users className="w-3.5 h-3.5" />} label="Followers" value={github.followers} />
+                        )}
+                        {github.public_repos != null && (
+                          <MiniStat icon={<Code2 className="w-3.5 h-3.5" />} label="Repos" value={github.public_repos} />
+                        )}
+                        {github.location && (
+                          <MiniStat icon={<MapPin className="w-3.5 h-3.5" />} label="Location" value={github.location} />
+                        )}
+                        {github.company && (
+                          <MiniStat icon={<Building2 className="w-3.5 h-3.5" />} label="Company" value={github.company} />
+                        )}
+                      </div>
 
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* PUBLIC RECORDS & WEB ARCHIVES                                        */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {public_records && (
-        public_records.wayback?.length > 0 ||
-        public_records.academic_profiles?.length > 0 ||
-        public_records.corporate_records?.length > 0 ||
-        public_records.sec_filings?.length > 0 ||
-        public_records.notices?.length > 0
-      ) && (
-        <section className="space-y-4">
-          <SectionHeader
-            icon={<Archive className="w-5 h-5 text-amber-400" />}
-            title="Public Records & Web Archives"
-          />
-          <div className="space-y-4">
-            {public_records.wayback?.length > 0 && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {public_records.wayback.map((wb: any) => (
-                  <Card key={wb.target_url} className="border-white/5 bg-white/[0.03]">
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-sm font-semibold flex items-center justify-between gap-2">
-                        <span className="truncate font-mono">{wb.target_url}</span>
-                        <Badge variant="outline" className="text-[10px] border-amber-500/30 bg-amber-500/10 text-amber-300 shrink-0">
-                          {wb.snapshot_count} snapshots
-                        </Badge>
-                      </CardTitle>
-                    </CardHeader>
-                    <CardContent className="space-y-2.5 text-xs">
-                      <p className="text-muted-foreground font-mono">
-                        Captured: {wb.first_capture} → {wb.last_capture}
-                      </p>
-                      {wb.notable_urls?.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {wb.notable_urls.map((snap: any) => (
-                            <a
-                              key={snap.archive_url}
-                              href={snap.archive_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-amber-200 hover:brightness-125"
-                            >
-                              <FileText className="w-3 h-3" />
-                              {snap.category || "archive"} ({snap.timestamp})
-                            </a>
-                          ))}
+                      {/* Extras */}
+                      <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
+                        {github.blog && (
+                          <a href={github.blog.startsWith("http") ? github.blog : `https://${github.blog}`}
+                            target="_blank" rel="noopener noreferrer"
+                            className="flex items-center gap-1 hover:text-indigo-400 transition-colors">
+                            <Link2 className="w-3 h-3" /> {github.blog}
+                          </a>
+                        )}
+                        {github.created_at && (
+                          <span className="flex items-center gap-1">
+                            <Calendar className="w-3 h-3" /> Joined {github.created_at?.slice(0, 10)}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Top Repos */}
+                      {github.top_repos?.length > 0 && (
+                        <div className="space-y-2 pt-1">
+                          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">Top Repositories</p>
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                            {github.top_repos.map((repo: any) => (
+                              <a key={repo.name} href={repo.url} target="_blank" rel="noopener noreferrer"
+                                className="flex flex-col gap-1 p-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/5 hover:border-indigo-500/30 transition-all text-sm">
+                                <span className="font-semibold truncate">{repo.name}</span>
+                                {repo.description && <span className="text-xs text-muted-foreground line-clamp-2">{repo.description}</span>}
+                                <div className="flex items-center gap-2 mt-auto pt-1 text-xs text-muted-foreground">
+                                  {repo.language && <span className="px-1.5 py-0.5 rounded bg-white/5">{repo.language}</span>}
+                                  <span className="flex items-center gap-0.5"><Star className="w-3 h-3" />{repo.stars}</span>
+                                </div>
+                              </a>
+                            ))}
+                          </div>
                         </div>
                       )}
-                    </CardContent>
-                  </Card>
-                ))}
-              </div>
-            )}
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            </section>
+          )}
 
-            {public_records.academic_profiles?.length > 0 && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {public_records.academic_profiles.map((ap: any) => (
-                  <Card key={ap.openalex_id} className="border-white/5 bg-white/[0.03]">
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-sm font-semibold flex items-center justify-between gap-2">
-                        <span className="flex items-center gap-2">
-                          <BookOpen className="w-4 h-4 text-emerald-400" />
-                          {ap.display_name}
-                        </span>
-                        <a href={ap.profile_url} target="_blank" rel="noopener noreferrer" className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1">
-                          OpenAlex <ExternalLink className="w-3 h-3" />
-                        </a>
-                      </CardTitle>
-                    </CardHeader>
-                    <CardContent className="space-y-3 text-xs">
-                      <div className="flex flex-wrap gap-2">
-                        <Badge variant="outline" className="text-[10px] border-emerald-500/30 text-emerald-300 bg-emerald-500/10">
-                          {ap.works_count} works
-                        </Badge>
-                        <Badge variant="outline" className="text-[10px] border-white/10">
-                          {ap.cited_by_count.toLocaleString()} citations
-                        </Badge>
-                        {ap.h_index != null && (
-                          <Badge variant="outline" className="text-[10px] border-white/10">
-                            h-index {ap.h_index}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* GOOGLE ECOSYSTEM                                                     */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {google_data?.found && (
+            <section className="space-y-4">
+              <SectionHeader icon={<FontAwesomeIcon icon={faGoogle} className="w-5 h-5" />} title="Google Ecosystem" />
+              <Card className="border-white/5 bg-white/[0.03]">
+                <CardContent className="p-6 space-y-4">
+                  <div className="flex items-center gap-4">
+                    {google_data.avatar_url && (
+                      <img src={google_data.avatar_url} alt="Google" className="w-14 h-14 rounded-full border-2 border-red-500/20" />
+                    )}
+                    <div>
+                      <p className="font-semibold">Google Account Detected</p>
+                      {google_data.user_id && (
+                        <p className="text-xs font-mono text-muted-foreground">{google_data.user_id}</p>
+                      )}
+                      <div className="flex gap-2 mt-1">
+                        {google_data.local_guide && (
+                          <Badge className="bg-yellow-500/10 text-yellow-400 border border-yellow-500/30 text-xs">
+                            <Star className="w-3 h-3 mr-1 fill-yellow-400" /> Local Guide
                           </Badge>
                         )}
                       </div>
-                      {ap.affiliations?.length > 0 && (
-                        <p className="text-muted-foreground">{ap.affiliations.join(" · ")}</p>
-                      )}
-                      {ap.top_works?.length > 0 && (
-                        <div className="space-y-1.5 pt-1">
-                          {ap.top_works.slice(0, 3).map((w: any, idx: number) => (
-                            <div key={`${w.title}-${idx}`} className="flex items-start justify-between gap-2 bg-white/[0.02] p-2 rounded border border-white/5">
-                              <a
-                                href={w.url || ap.profile_url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-slate-200 hover:underline line-clamp-1"
-                              >
-                                {w.title}
-                              </a>
-                              <span className="text-muted-foreground font-mono shrink-0">
-                                {w.publication_year || ""}
-                              </span>
+                    </div>
+                  </div>
+                  {google_data.active_apps?.length > 0 && (
+                    <div>
+                      <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest mb-2">Active Google Apps</p>
+                      <div className="flex flex-wrap gap-2">
+                        {google_data.active_apps.map((app: string) => (
+                          <Badge key={app} variant="outline" className="text-xs bg-red-500/10 text-red-400 border-red-500/20">{app}</Badge>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {google_data.maps_reviews?.length > 0 && (
+                    <div>
+                      <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest mb-2">Maps Reviews</p>
+                      <div className="space-y-2">
+                        {google_data.maps_reviews.map((rev: any, idx: number) => (
+                          <div key={idx} className="p-3 rounded-xl bg-white/5 text-sm">
+                            <div className="flex items-center justify-between mb-1">
+                              <span className="flex items-center gap-1 font-medium"><MapPin className="w-3 h-3" />{rev.location}</span>
+                              {rev.rating != null && (
+                                <span className="flex items-center gap-1 text-yellow-400"><Star className="w-3 h-3 fill-yellow-400" />{rev.rating}</span>
+                              )}
                             </div>
+                            {rev.comment && <p className="text-muted-foreground italic text-xs">"{rev.comment}"</p>}
+                            {rev.date && <p className="text-xs text-muted-foreground/60 mt-1">{rev.date}</p>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {!google_data.active_apps?.length && !google_data.maps_reviews?.length && (
+                    <p className="text-sm text-muted-foreground">Google account confirmed. No public Maps or app activity found.</p>
+                  )}
+                </CardContent>
+              </Card>
+            </section>
+          )}
+
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* REGISTERED ACCOUNTS GRID                                            */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          <section className="space-y-4">
+            <SectionHeader
+              icon={<Globe className="w-5 h-5" />}
+              title={`Registered Accounts`}
+              count={profiles.length}
+            />
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {profiles.length > 0 ? (
+                profiles.map((acc: any, index: number) => (
+                  <Card
+                    key={index}
+                    className="group border-white/5 bg-white/[0.03] hover:border-white/10 hover:bg-white/[0.06] transition-all duration-200 overflow-hidden"
+                  >
+                    <CardHeader className="pb-3 pt-5 px-5">
+                      <div className="flex items-start justify-between">
+                        <div className="flex items-center gap-3">
+                          {/* Avatar / Icon */}
+                          <div className="w-12 h-12 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center text-muted-foreground overflow-hidden shrink-0">
+                            {acc.avatar_url ? (
+                              <img
+                                src={acc.avatar_url}
+                                alt={acc.platform}
+                                className="w-full h-full object-cover"
+                                onError={(e) => {
+                                  const el = e.currentTarget as HTMLImageElement;
+                                  el.style.display = "none";
+                                  el.parentElement!.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`;
+                                }}
+                              />
+                            ) : (
+                              getPlatformIcon(acc.platform)
+                            )}
+                          </div>
+                          <div>
+                            <CardTitle className="text-base leading-tight">{acc.platform}</CardTitle>
+                            {acc.details?.category && (
+                              <p className="text-xs text-muted-foreground capitalize">{acc.details.category}</p>
+                            )}
+                          </div>
+                        </div>
+                        <Badge variant="secondary" className="text-[10px] shrink-0 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                          <CheckCircle2 className="w-2.5 h-2.5 mr-1" />Active
+                        </Badge>
+                      </div>
+                    </CardHeader>
+
+                    <CardContent className="px-5 pb-5 space-y-3">
+                      {acc.username && (
+                        <div className="text-xs font-mono bg-white/5 px-3 py-1.5 rounded-lg text-muted-foreground">
+                          @{acc.username}
+                        </div>
+                      )}
+
+                      {acc.details && (
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
+                          {acc.details.followers != null && (
+                            <div className="flex items-center gap-1">
+                              <Users className="w-3 h-3" />
+                              <span>{acc.details.followers.toLocaleString()} followers</span>
+                            </div>
+                          )}
+                          {acc.details.company && (
+                            <div className="flex items-center gap-1">
+                              <Building2 className="w-3 h-3" />
+                              <span className="truncate">{acc.details.company}</span>
+                            </div>
+                          )}
+                          {acc.details.location && (
+                            <div className="flex items-center gap-1">
+                              <MapPin className="w-3 h-3" />
+                              <span className="truncate">{acc.details.location}</span>
+                            </div>
+                          )}
+                          {acc.details.public_repos != null && (
+                            <div className="flex items-center gap-1">
+                              <Code2 className="w-3 h-3" />
+                              <span>{acc.details.public_repos} repos</span>
+                            </div>
+                          )}
+                          {acc.details.type && acc.details.type !== "Registered" && (
+                            <div className="col-span-2 text-xs text-indigo-400">{acc.details.type}</div>
+                          )}
+                        </div>
+                      )}
+
+                      {acc.url && (
+                        <a
+                          href={acc.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={buttonVariants({ variant: "outline", size: "sm", className: "w-full text-xs gap-1.5 mt-1" })}
+                        >
+                          View Profile <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                    </CardContent>
+                  </Card>
+                ))
+              ) : (
+                <Card className="col-span-full border-white/5 bg-white/[0.03]">
+                  <CardContent className="p-12 text-center">
+                    <Globe className="w-10 h-10 text-muted-foreground/30 mx-auto mb-3" />
+                    <p className="text-muted-foreground">No registered accounts found for this email.</p>
+                  </CardContent>
+                </Card>
+              )}
+            </div>
+          </section>
+
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* DATA BREACHES                                                        */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          <section className="space-y-4">
+            <SectionHeader
+              icon={<ShieldX className="w-5 h-5 text-red-400" />}
+              title="Data Breaches"
+              count={breachCount}
+              countColor={breachCount > 0 ? "bg-red-500/20 text-red-400" : undefined}
+            />
+            {filteredBreaches.length > 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {filteredBreaches.map((b: any, idx: number) => (
+                  <Card key={idx} className="border-red-500/10 bg-red-500/[0.03] hover:border-red-500/20 transition-all">
+                    <CardContent className="p-5 space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <p className="font-semibold">{b.name}</p>
+                          {b.domain && <p className="text-xs text-muted-foreground">{b.domain}</p>}
+                        </div>
+                        <div className="text-right shrink-0">
+                          {b.breach_date && (
+                            <Badge variant="outline" className="text-xs border-red-500/20 text-red-400">
+                              {b.breach_date.slice(0, 10)}
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                      {b.data_classes?.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {b.data_classes.map((dc: string) => (
+                            <span key={dc} className="text-[10px] px-2 py-0.5 rounded-full bg-red-500/10 text-red-300 border border-red-500/10">
+                              {dc}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {b.pwn_count && (
+                        <p className="text-xs text-muted-foreground">
+                          {b.pwn_count.toLocaleString()} accounts affected
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            ) : (
+              <Card className="border-emerald-500/10 bg-emerald-500/[0.03]">
+                <CardContent className="p-6 flex items-center gap-3">
+                  <ShieldCheck className="w-8 h-8 text-emerald-400 shrink-0" />
+                  <div>
+                    <p className="font-semibold text-emerald-400">No Breaches Found</p>
+                    <p className="text-sm text-muted-foreground">This email was not found in any known data breaches.</p>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+          </section>
+
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* DISCOVERED PIVOTS                                                    */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {pivots.length > 0 && (
+            <section className="space-y-4">
+              <SectionHeader
+                icon={<GitBranch className="w-5 h-5 text-indigo-400" />}
+                title="Discovered Pivots"
+                count={pivots.length}
+                countColor="bg-indigo-500/15 text-indigo-300"
+              />
+              <Card className="border-white/5 bg-white/[0.03]">
+                <CardContent className="p-5 flex flex-wrap gap-2.5">
+                  {pivots.map((p: any, idx: number) => {
+                    const isClickable = p.pivot_type === "username" || p.pivot_type === "name" || p.pivot_type === "email";
+                    const isUsername = p.pivot_type === "username";
+                    const isScanning = Boolean(deepScanningHandles[p.value]);
+                    const confStyle =
+                      p.confidence === "high"
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                        : p.confidence === "medium"
+                          ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                          : "border-white/10 bg-white/5 text-muted-foreground";
+                    return (
+                      <div
+                        key={`${p.pivot_type}-${p.value}-${idx}`}
+                        title={`Source: ${p.source} (${p.confidence} confidence)`}
+                        className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs ${confStyle}`}
+                      >
+                        <span className="uppercase text-[10px] opacity-70 font-semibold">{p.pivot_type}</span>
+                        <span className="font-mono font-semibold">{p.value}</span>
+                        <span className="text-[10px] opacity-60">• {p.source}</span>
+                        {isUsername && (
+                          p.deep_scanned ? (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200 text-[10px] font-semibold">
+                              <CheckCircle2 className="w-3 h-3" /> Deep Scanned
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isScanning}
+                              onClick={() => handleDeepScanPivot(p.value)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-200 text-[10px] font-semibold transition-colors disabled:opacity-50"
+                            >
+                              {isScanning ? (
+                                <><Loader variant="scramble" size={14} labels={{ scramble: "WAIT" }} className="text-indigo-200" /> Scanning</>
+                              ) : (
+                                "Deep Scan"
+                              )}
+                            </button>
+                          )
+                        )}
+                        {isClickable && (
+                          <button
+                            type="button"
+                            onClick={() => handlePivotSearch(p.value, p.pivot_type)}
+                            title="Open in new search"
+                            className="p-0.5 rounded hover:bg-white/10 transition-colors"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </CardContent>
+              </Card>
+            </section>
+          )}
+
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* SOCIAL PROFILES (VERIFIED & LIKELY WAVE 2/3 ENRICHMENT)              */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {confidentSocials.length > 0 && (
+            <section className="space-y-4">
+              <SectionHeader
+                icon={<Sparkles className="w-5 h-5 text-cyan-400" />}
+                title="Verified & Likely Social Profiles"
+                count={confidentSocials.length}
+                countColor="bg-cyan-500/15 text-cyan-300"
+              />
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {confidentSocials.map((sp: any) => (
+                  <Card key={`${sp.platform}-${sp.url}`} className="border-white/5 bg-white/[0.03] hover:border-cyan-500/30 transition-colors">
+                    <CardContent className="p-5 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {sp.avatar_url ? (
+                            <img
+                              src={sp.avatar_url}
+                              alt={sp.username}
+                              referrerPolicy="no-referrer"
+                              className="w-10 h-10 rounded-full object-cover border border-white/10 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-10 h-10 rounded-full bg-white/5 flex items-center justify-center text-cyan-400 shrink-0">
+                              {getPlatformIcon(sp.platform)}
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <p className="font-semibold text-sm truncate">{sp.display_name || sp.username}</p>
+                            <p className="text-xs font-mono text-muted-foreground truncate">
+                              {sp.platform} • @{sp.username}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          <Badge
+                            variant="outline"
+                            className={`text-[10px] ${sp.bucket === "verified" || sp.confidence === "high"
+                                ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
+                                : "border-amber-500/30 text-amber-300 bg-amber-500/10"
+                              }`}
+                          >
+                            {sp.bucket ? `${sp.bucket} ${Math.round((sp.confidence_score ?? 0) * 100)}%` : sp.confidence}
+                          </Badge>
+                          <span className="text-[9px] text-muted-foreground uppercase tracking-wider">
+                            {sp.source === "maigret" ? "Maigret" : "Verified API"}
+                          </span>
+                        </div>
+                      </div>
+                      {sp.bio && (
+                        <p className="text-xs text-muted-foreground line-clamp-2">{sp.bio}</p>
+                      )}
+                      {sp.match_reasons?.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {sp.match_reasons.slice(0, 2).map((reason: string) => (
+                            <span key={reason} className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300/90 border border-emerald-500/15 truncate max-w-[220px]">
+                              {reason}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {sp.extracted_fields && Object.keys(sp.extracted_fields).length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {Object.entries(sp.extracted_fields).slice(0, 3).map(([k, v]) => (
+                            <span key={k} className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-muted-foreground truncate max-w-[160px]">
+                              {k}: {String(v)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between pt-1 text-xs text-muted-foreground">
+                        <span>
+                          {sp.followers != null ? `${sp.followers.toLocaleString()} followers` : sp.location || ""}
+                        </span>
+                        <a
+                          href={sp.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-cyan-400 hover:underline font-medium"
+                        >
+                          View <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* PGP & KEYBASE CRYPTOGRAPHIC VERIFICATION                             */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {(pgp?.found || keybase?.found) && (
+            <section className="space-y-4">
+              <SectionHeader
+                icon={<KeyRound className="w-5 h-5 text-emerald-400" />}
+                title="Cryptographic Identity (PGP & Keybase)"
+              />
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {pgp?.found && (
+                  <Card className="border-white/5 bg-white/[0.03]">
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm font-semibold flex items-center justify-between">
+                        <span>OpenPGP Keyserver</span>
+                        {pgp.key_url && (
+                          <a href={pgp.key_url} target="_blank" rel="noopener noreferrer" className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1">
+                            Key <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-2 text-xs">
+                      {pgp.fingerprint && (
+                        <p className="font-mono text-muted-foreground truncate">FP: {pgp.fingerprint}</p>
+                      )}
+                      {pgp.uids?.map((uid: string) => (
+                        <p key={uid} className="font-mono text-slate-200 bg-white/[0.03] px-2.5 py-1 rounded border border-white/5">
+                          {uid}
+                        </p>
+                      ))}
+                    </CardContent>
+                  </Card>
+                )}
+                {keybase?.found && (
+                  <Card className="border-white/5 bg-white/[0.03]">
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm font-semibold flex items-center justify-between">
+                        <span>Keybase (@{keybase.username})</span>
+                        {keybase.profile_url && (
+                          <a href={keybase.profile_url} target="_blank" rel="noopener noreferrer" className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1">
+                            Profile <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-2 text-xs">
+                      {keybase.full_name && <p className="font-semibold text-sm">{keybase.full_name}</p>}
+                      {keybase.bio && <p className="text-muted-foreground">{keybase.bio}</p>}
+                      {keybase.proofs?.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {keybase.proofs.map((pr: any, i: number) => (
+                            <a
+                              key={`${pr.proof_type}-${pr.nametag}-${i}`}
+                              href={pr.service_url || keybase.profile_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 hover:brightness-125"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              {pr.proof_type}: {pr.nametag}
+                            </a>
                           ))}
                         </div>
                       )}
                     </CardContent>
                   </Card>
-                ))}
+                )}
               </div>
-            )}
+            </section>
+          )}
 
-            {(public_records.corporate_records?.length > 0 || public_records.sec_filings?.length > 0) && (
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* WEB MENTIONS & LINKEDIN DORKS                                        */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {dorks.length > 0 && (
+            <section className="space-y-4">
+              <SectionHeader
+                icon={<Search className="w-5 h-5 text-blue-400" />}
+                title="Web Mentions & LinkedIn"
+                count={dorks.length}
+                countColor="bg-blue-500/15 text-blue-300"
+              />
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {public_records.corporate_records?.length > 0 && (
-                  <Card className="border-white/5 bg-white/[0.03]">
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-sm font-semibold">Corporate Directorships (OpenCorporates)</CardTitle>
-                    </CardHeader>
-                    <CardContent className="space-y-2 text-xs">
-                      {public_records.corporate_records.map((cr: any, i: number) => (
-                        <div key={`${cr.company_name}-${i}`} className="flex items-center justify-between gap-2 p-2 rounded bg-white/[0.02] border border-white/5">
-                          <div className="min-w-0">
-                            <p className="font-semibold text-slate-200 truncate">{cr.company_name}</p>
-                            <p className="text-muted-foreground">
-                              {[cr.position, cr.jurisdiction_code?.toUpperCase()].filter(Boolean).join(" · ")}
-                            </p>
-                          </div>
-                          {cr.source_url && (
-                            <a href={cr.source_url} target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:underline shrink-0">
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
-                          )}
+                {dorks.map((d: any, idx: number) => {
+                  const isLinkedIn = d.source === "linkedin" || String(d.url || "").includes("linkedin.com");
+                  return (
+                    <Card
+                      key={`${d.url}-${idx}`}
+                      className={`border-white/5 bg-white/[0.03] ${isLinkedIn ? "border-blue-500/30 bg-blue-500/[0.04]" : ""}`}
+                    >
+                      <CardContent className="p-4 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <a
+                            href={d.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-semibold text-sm text-blue-300 hover:underline line-clamp-1"
+                          >
+                            {d.title}
+                          </a>
+                          <Badge
+                            variant="outline"
+                            className={`text-[10px] shrink-0 ${isLinkedIn
+                                ? "border-blue-500/40 bg-blue-500/15 text-blue-300"
+                                : "border-white/10 text-muted-foreground"
+                              }`}
+                          >
+                            {isLinkedIn ? "LinkedIn" : d.source || "web"}
+                          </Badge>
                         </div>
-                      ))}
-                    </CardContent>
-                  </Card>
-                )}
-
-                {public_records.sec_filings?.length > 0 && (
-                  <Card className="border-white/5 bg-white/[0.03]">
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-sm font-semibold">SEC EDGAR Filings</CardTitle>
-                    </CardHeader>
-                    <CardContent className="space-y-2 text-xs">
-                      {public_records.sec_filings.map((sf: any, i: number) => (
-                        <div key={`${sf.accession_number || sf.entity_name}-${i}`} className="flex items-center justify-between gap-2 p-2 rounded bg-white/[0.02] border border-white/5">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <Badge variant="outline" className="text-[10px] border-amber-500/30 text-amber-300">
-                                {sf.form_type}
-                              </Badge>
-                              <span className="font-semibold text-slate-200 truncate">{sf.entity_name}</span>
-                            </div>
-                            {sf.filed_date && <p className="text-muted-foreground font-mono mt-0.5">{sf.filed_date}</p>}
-                          </div>
-                          {sf.filing_url && (
-                            <a href={sf.filing_url} target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:underline shrink-0">
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
-                          )}
-                        </div>
-                      ))}
-                    </CardContent>
-                  </Card>
-                )}
+                        {d.snippet && (
+                          <p className="text-xs text-muted-foreground line-clamp-2">{d.snippet}</p>
+                        )}
+                        <p className="text-[11px] font-mono text-muted-foreground/70 truncate">{d.url}</p>
+                      </CardContent>
+                    </Card>
+                  );
+                })}
               </div>
-            )}
+            </section>
+          )}
 
-            {public_records.notices?.length > 0 && (
-              <div className="text-xs text-muted-foreground/80 flex flex-wrap gap-2">
-                {public_records.notices.map((n: string) => (
-                  <span key={n} className="px-2.5 py-1 rounded bg-white/[0.03] border border-white/5">
-                    {n}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* DOMAIN INTELLIGENCE                                                  */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {domain && (
-        <section className="space-y-4">
-          <SectionHeader icon={<Server className="w-5 h-5 text-cyan-400" />} title="Domain Intelligence" />
-          <Card className="border-white/5 bg-white/[0.03]">
-            <CardContent className="p-6">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                {/* Left: WHOIS */}
-                <div className="space-y-3">
-                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">WHOIS</p>
-                  <div className="space-y-2 text-sm">
-                    <DomainRow label="Domain" value={domain.domain} mono />
-                    <DomainRow label="Registrar" value={domain.registrar} />
-                    <DomainRow label="Created" value={domain.creation_date?.slice(0, 10)} />
-                    <DomainRow label="Expires" value={domain.expiration_date?.slice(0, 10)} />
-                    {domain.nameservers?.length > 0 && (
-                      <DomainRow label="Nameservers" value={domain.nameservers.join(", ")} mono />
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* PROFESSIONAL & LINKEDIN PROFILE                                      */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {professional && (
+            <section className="space-y-4">
+              <SectionHeader
+                icon={<Briefcase className="w-5 h-5 text-sky-400" />}
+                title="Professional & LinkedIn Profile"
+              />
+              <Card className="border-sky-500/20 bg-sky-500/[0.03]">
+                <CardContent className="p-6 space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-xl font-bold">{professional.full_name || displayTarget}</h3>
+                        <Badge variant="outline" className="text-[10px] border-sky-500/30 bg-sky-500/10 text-sky-300 uppercase">
+                          {professional.provider}
+                        </Badge>
+                        <Badge
+                          variant="outline"
+                          className={`text-[10px] ${professional.confidence === "high"
+                              ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
+                              : professional.confidence === "medium"
+                                ? "border-amber-500/30 text-amber-300 bg-amber-500/10"
+                                : "border-white/10 text-muted-foreground"
+                            }`}
+                        >
+                          {professional.confidence}
+                        </Badge>
+                      </div>
+                      {professional.headline && (
+                        <p className="text-sm text-slate-200">{professional.headline}</p>
+                      )}
+                      <div className="flex flex-wrap gap-3 text-xs text-muted-foreground pt-1">
+                        {(professional.current_role || professional.current_company) && (
+                          <span className="inline-flex items-center gap-1">
+                            <Building2 className="w-3.5 h-3.5 text-sky-400" />
+                            {[professional.current_role, professional.current_company].filter(Boolean).join(" @ ")}
+                            {professional.current_company_domain && (
+                              <span className="font-mono text-sky-300/80">({professional.current_company_domain})</span>
+                            )}
+                          </span>
+                        )}
+                        {professional.location && (
+                          <span className="inline-flex items-center gap-1">
+                            <MapPin className="w-3.5 h-3.5 text-sky-400" />
+                            {professional.location}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {professional.linkedin_url && (
+                      <a
+                        href={professional.linkedin_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={buttonVariants({ variant: "outline", size: "sm", className: "gap-1.5 border-sky-500/30 text-sky-300 hover:bg-sky-500/10 shrink-0" })}
+                      >
+                        LinkedIn Profile <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
                     )}
                   </div>
-                </div>
-                {/* Right: Email security */}
-                <div className="space-y-3">
-                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">Email Security</p>
-                  <div className="space-y-2 text-sm">
-                    {domain.organization && <DomainRow label="Organization" value={domain.organization} />}
-                    {domain.email_pattern && <DomainRow label="Email Pattern" value={domain.email_pattern} mono />}
-                    <SecurityRow label="SPF" value={domain.spf_record} />
-                    <SecurityRow label="DMARC" value={domain.dmarc_record} />
-                    {domain.mx_records?.length > 0 && (
-                      <div>
-                        <p className="text-xs text-muted-foreground mb-1">MX Records</p>
-                        {domain.mx_records.map((mx: string) => (
-                          <p key={mx} className="text-xs font-mono text-cyan-300/80 truncate">{mx}</p>
+
+                  {professional.summary && (
+                    <p className="text-xs text-muted-foreground leading-relaxed border-l-2 border-sky-500/30 pl-3">
+                      {professional.summary}
+                    </p>
+                  )}
+
+                  {professional.work_history?.length > 0 && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Work History</p>
+                      <div className="space-y-2 border-l border-white/10 pl-4">
+                        {professional.work_history.map((w: any, i: number) => (
+                          <div key={`${w.company}-${i}`} className="text-xs space-y-0.5">
+                            <p className="font-semibold text-slate-200">
+                              {w.role ? `${w.role} — ` : ""}{w.company}
+                            </p>
+                            {w.date_range && <p className="text-muted-foreground font-mono text-[11px]">{w.date_range}</p>}
+                            {w.description && <p className="text-muted-foreground line-clamp-2">{w.description}</p>}
+                          </div>
                         ))}
                       </div>
-                    )}
-                  </div>
-                </div>
-              </div>
+                    </div>
+                  )}
 
-              {domain.contacts?.length > 0 && (
-                <div className="mt-6 pt-5 border-t border-white/10 space-y-3">
-                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">
-                    Discovered Domain Contacts ({domain.contacts.length})
-                  </p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-                    {domain.contacts.map((ct: any) => (
-                      <div key={ct.email} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white/[0.02] border border-white/5">
-                        <div className="min-w-0">
-                          <p className="font-mono font-semibold text-slate-200 truncate">{ct.email}</p>
-                          <p className="text-muted-foreground truncate">
-                            {[ct.first_name, ct.last_name].filter(Boolean).join(" ") || "Contact"}
-                            {ct.position ? ` · ${ct.position}` : ""}
-                          </p>
-                        </div>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => handlePivotSearch(ct.email, "email")}
-                          className="h-7 px-2.5 text-[11px] shrink-0"
-                        >
-                          Pivot Scan
-                        </Button>
+                  {professional.education?.length > 0 && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Education</p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {professional.education.map((edu: any, i: number) => (
+                          <div key={`${edu.school}-${i}`} className="flex items-start gap-2 text-xs bg-white/[0.03] p-2.5 rounded-lg border border-white/5">
+                            <GraduationCap className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                            <div>
+                              <p className="font-semibold text-slate-200">{edu.school}</p>
+                              {(edu.degree || edu.field_of_study) && (
+                                <p className="text-muted-foreground">{[edu.degree, edu.field_of_study].filter(Boolean).join(" in ")}</p>
+                              )}
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </section>
-      )}
+                    </div>
+                  )}
 
-      {/* ─── Close Tab 1 & Render Tab 2 / Tab 3 ────────────────────────── */}
+                  {professional.skills?.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {professional.skills.slice(0, 12).map((sk: string) => (
+                        <span key={sk} className="text-[11px] px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-muted-foreground">
+                          {sk}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </section>
+          )}
+
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* PUBLIC RECORDS & WEB ARCHIVES                                        */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {public_records && (
+            public_records.wayback?.length > 0 ||
+            public_records.academic_profiles?.length > 0 ||
+            public_records.corporate_records?.length > 0 ||
+            public_records.sec_filings?.length > 0 ||
+            public_records.notices?.length > 0
+          ) && (
+              <section className="space-y-4">
+                <SectionHeader
+                  icon={<Archive className="w-5 h-5 text-amber-400" />}
+                  title="Public Records & Web Archives"
+                />
+                <div className="space-y-4">
+                  {public_records.wayback?.length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {public_records.wayback.map((wb: any) => (
+                        <Card key={wb.target_url} className="border-white/5 bg-white/[0.03]">
+                          <CardHeader className="pb-2">
+                            <CardTitle className="text-sm font-semibold flex items-center justify-between gap-2">
+                              <span className="truncate font-mono">{wb.target_url}</span>
+                              <Badge variant="outline" className="text-[10px] border-amber-500/30 bg-amber-500/10 text-amber-300 shrink-0">
+                                {wb.snapshot_count} snapshots
+                              </Badge>
+                            </CardTitle>
+                          </CardHeader>
+                          <CardContent className="space-y-2.5 text-xs">
+                            <p className="text-muted-foreground font-mono">
+                              Captured: {wb.first_capture} → {wb.last_capture}
+                            </p>
+                            {wb.notable_urls?.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {wb.notable_urls.map((snap: any) => (
+                                  <a
+                                    key={snap.archive_url}
+                                    href={snap.archive_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-amber-200 hover:brightness-125"
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    {snap.category || "archive"} ({snap.timestamp})
+                                  </a>
+                                ))}
+                              </div>
+                            )}
+                          </CardContent>
+                        </Card>
+                      ))}
+                    </div>
+                  )}
+
+                  {public_records.academic_profiles?.length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {public_records.academic_profiles.map((ap: any) => (
+                        <Card key={ap.openalex_id} className="border-white/5 bg-white/[0.03]">
+                          <CardHeader className="pb-2">
+                            <CardTitle className="text-sm font-semibold flex items-center justify-between gap-2">
+                              <span className="flex items-center gap-2">
+                                <BookOpen className="w-4 h-4 text-emerald-400" />
+                                {ap.display_name}
+                              </span>
+                              <a href={ap.profile_url} target="_blank" rel="noopener noreferrer" className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1">
+                                OpenAlex <ExternalLink className="w-3 h-3" />
+                              </a>
+                            </CardTitle>
+                          </CardHeader>
+                          <CardContent className="space-y-3 text-xs">
+                            <div className="flex flex-wrap gap-2">
+                              <Badge variant="outline" className="text-[10px] border-emerald-500/30 text-emerald-300 bg-emerald-500/10">
+                                {ap.works_count} works
+                              </Badge>
+                              <Badge variant="outline" className="text-[10px] border-white/10">
+                                {ap.cited_by_count.toLocaleString()} citations
+                              </Badge>
+                              {ap.h_index != null && (
+                                <Badge variant="outline" className="text-[10px] border-white/10">
+                                  h-index {ap.h_index}
+                                </Badge>
+                              )}
+                            </div>
+                            {ap.affiliations?.length > 0 && (
+                              <p className="text-muted-foreground">{ap.affiliations.join(" · ")}</p>
+                            )}
+                            {ap.top_works?.length > 0 && (
+                              <div className="space-y-1.5 pt-1">
+                                {ap.top_works.slice(0, 3).map((w: any, idx: number) => (
+                                  <div key={`${w.title}-${idx}`} className="flex items-start justify-between gap-2 bg-white/[0.02] p-2 rounded border border-white/5">
+                                    <a
+                                      href={w.url || ap.profile_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-slate-200 hover:underline line-clamp-1"
+                                    >
+                                      {w.title}
+                                    </a>
+                                    <span className="text-muted-foreground font-mono shrink-0">
+                                      {w.publication_year || ""}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </CardContent>
+                        </Card>
+                      ))}
+                    </div>
+                  )}
+
+                  {(public_records.corporate_records?.length > 0 || public_records.sec_filings?.length > 0) && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {public_records.corporate_records?.length > 0 && (
+                        <Card className="border-white/5 bg-white/[0.03]">
+                          <CardHeader className="pb-2">
+                            <CardTitle className="text-sm font-semibold">Corporate Directorships (OpenCorporates)</CardTitle>
+                          </CardHeader>
+                          <CardContent className="space-y-2 text-xs">
+                            {public_records.corporate_records.map((cr: any, i: number) => (
+                              <div key={`${cr.company_name}-${i}`} className="flex items-center justify-between gap-2 p-2 rounded bg-white/[0.02] border border-white/5">
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-slate-200 truncate">{cr.company_name}</p>
+                                  <p className="text-muted-foreground">
+                                    {[cr.position, cr.jurisdiction_code?.toUpperCase()].filter(Boolean).join(" · ")}
+                                  </p>
+                                </div>
+                                {cr.source_url && (
+                                  <a href={cr.source_url} target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:underline shrink-0">
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </a>
+                                )}
+                              </div>
+                            ))}
+                          </CardContent>
+                        </Card>
+                      )}
+
+                      {public_records.sec_filings?.length > 0 && (
+                        <Card className="border-white/5 bg-white/[0.03]">
+                          <CardHeader className="pb-2">
+                            <CardTitle className="text-sm font-semibold">SEC EDGAR Filings</CardTitle>
+                          </CardHeader>
+                          <CardContent className="space-y-2 text-xs">
+                            {public_records.sec_filings.map((sf: any, i: number) => (
+                              <div key={`${sf.accession_number || sf.entity_name}-${i}`} className="flex items-center justify-between gap-2 p-2 rounded bg-white/[0.02] border border-white/5">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <Badge variant="outline" className="text-[10px] border-amber-500/30 text-amber-300">
+                                      {sf.form_type}
+                                    </Badge>
+                                    <span className="font-semibold text-slate-200 truncate">{sf.entity_name}</span>
+                                  </div>
+                                  {sf.filed_date && <p className="text-muted-foreground font-mono mt-0.5">{sf.filed_date}</p>}
+                                </div>
+                                {sf.filing_url && (
+                                  <a href={sf.filing_url} target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:underline shrink-0">
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </a>
+                                )}
+                              </div>
+                            ))}
+                          </CardContent>
+                        </Card>
+                      )}
+                    </div>
+                  )}
+
+                  {public_records.notices?.length > 0 && (
+                    <div className="text-xs text-muted-foreground/80 flex flex-wrap gap-2">
+                      {public_records.notices.map((n: string) => (
+                        <span key={n} className="px-2.5 py-1 rounded bg-white/[0.03] border border-white/5">
+                          {n}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {/* DOMAIN INTELLIGENCE                                                  */}
+          {/* ═══════════════════════════════════════════════════════════════════ */}
+          {domain && (
+            <section className="space-y-4">
+              <SectionHeader icon={<Server className="w-5 h-5 text-cyan-400" />} title="Domain Intelligence" />
+              <Card className="border-white/5 bg-white/[0.03]">
+                <CardContent className="p-6">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    {/* Left: WHOIS */}
+                    <div className="space-y-3">
+                      <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">WHOIS</p>
+                      <div className="space-y-2 text-sm">
+                        <DomainRow label="Domain" value={domain.domain} mono />
+                        <DomainRow label="Registrar" value={domain.registrar} />
+                        <DomainRow label="Created" value={domain.creation_date?.slice(0, 10)} />
+                        <DomainRow label="Expires" value={domain.expiration_date?.slice(0, 10)} />
+                        {domain.nameservers?.length > 0 && (
+                          <DomainRow label="Nameservers" value={domain.nameservers.join(", ")} mono />
+                        )}
+                      </div>
+                    </div>
+                    {/* Right: Email security */}
+                    <div className="space-y-3">
+                      <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">Email Security</p>
+                      <div className="space-y-2 text-sm">
+                        {domain.organization && <DomainRow label="Organization" value={domain.organization} />}
+                        {domain.email_pattern && <DomainRow label="Email Pattern" value={domain.email_pattern} mono />}
+                        <SecurityRow label="SPF" value={domain.spf_record} />
+                        <SecurityRow label="DMARC" value={domain.dmarc_record} />
+                        {domain.mx_records?.length > 0 && (
+                          <div>
+                            <p className="text-xs text-muted-foreground mb-1">MX Records</p>
+                            {domain.mx_records.map((mx: string) => (
+                              <p key={mx} className="text-xs font-mono text-cyan-300/80 truncate">{mx}</p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {domain.contacts?.length > 0 && (
+                    <div className="mt-6 pt-5 border-t border-white/10 space-y-3">
+                      <p className="text-xs font-semibold text-muted-foreground uppercase tracking-widest">
+                        Discovered Domain Contacts ({domain.contacts.length})
+                      </p>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                        {domain.contacts.map((ct: any) => (
+                          <div key={ct.email} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white/[0.02] border border-white/5">
+                            <div className="min-w-0">
+                              <p className="font-mono font-semibold text-slate-200 truncate">{ct.email}</p>
+                              <p className="text-muted-foreground truncate">
+                                {[ct.first_name, ct.last_name].filter(Boolean).join(" ") || "Contact"}
+                                {ct.position ? ` · ${ct.position}` : ""}
+                              </p>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => handlePivotSearch(ct.email, "email")}
+                              className="h-7 px-2.5 text-[11px] shrink-0"
+                            >
+                              Pivot Scan
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </section>
+          )}
+
+          {/* ─── Close Tab 1 & Render Tab 2 / Tab 3 ────────────────────────── */}
         </>
       )}
 
       {activeTab === "graph" && (
         <section className="space-y-4">
           <SectionHeader icon={<Network className="w-5 h-5 text-indigo-400" />} title="Identity Correlation Graph" />
-          <IdentityGraph graph={identity_graph} />
+          <IdentityGraph graph={identity_graph} searchId={searchId} enablePivot={true} />
         </section>
       )}
+
+      {activeTab === "timeline" && (
+        <section className="space-y-4">
+          <SectionHeader icon={<Clock className="w-5 h-5 text-indigo-400" />} title="Chronological Timeline" />
+          <TimelineView searchId={searchId} />
+        </section>
+      )}
+
+      {activeTab === "geo" && (
+        <section className="space-y-4">
+          <SectionHeader icon={<MapPin className="w-5 h-5 text-indigo-400" />} title="Geographic & Infrastructure Map" />
+          <GeoInfraMap searchId={searchId} />
+        </section>
+      )}
+
+      <AttachSearchModal
+        open={addToCaseOpen}
+        mode="add-search-to-existing-case"
+        searchId={searchId}
+        onClose={() => setAddToCaseOpen(false)}
+      />
 
       {activeTab === "evidence" && (
         <div className="space-y-8">

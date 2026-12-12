@@ -20,6 +20,11 @@ _memory_store: Dict[str, List[Dict]] = {
     "reports": [],
     "watchlists": [],
     "batches": [],  # Phase 2: bulk CSV scan batches
+    "background_jobs": [],  # Phase A: persistent ARQ/background jobs
+    "cases": [],  # Phase B: analyst case workspaces
+    "case_searches": [],  # Phase B: case <-> search links
+    "case_notes": [],  # Phase B: case markdown notes
+    "geocode_cache": {},  # Phase B: query_key -> entry dict
 }
 
 _supabase_client = None
@@ -174,3 +179,457 @@ def update_batch(batch_id: str, **kwargs) -> Optional[Dict]:
             record.update(kwargs)
             return record
     return None
+
+
+# ---------------------------------------------------------------------------
+# Background Jobs helpers (Phase A — ARQ / async job tracking)
+# ---------------------------------------------------------------------------
+
+async def create_background_job(
+    user_id: Optional[str],
+    job_type: str,
+    payload: Dict[str, Any],
+    progress_total: int = 0,
+) -> Dict:
+    """Create a persistent background job record (Supabase or in-memory fallback)."""
+    record = {
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "job_type": job_type,
+        "status": "queued",
+        "progress_current": 0,
+        "progress_total": progress_total,
+        "payload": payload,
+        "result_ref": None,
+        "error_message": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "started_at": None,
+        "completed_at": None,
+    }
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("background_jobs").insert(record).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] create_background_job failed: {exc}")
+    _memory_store["background_jobs"].append(record)
+    return record
+
+
+async def update_background_job(job_id: str, **kwargs) -> Optional[Dict]:
+    """Update status/progress fields on a background job."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if kwargs.get("status") == "running" and "started_at" not in kwargs:
+        kwargs["started_at"] = now_iso
+    if kwargs.get("status") in ("completed", "failed", "cancelled") and "completed_at" not in kwargs:
+        kwargs["completed_at"] = now_iso
+
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("background_jobs").update(kwargs).eq("id", job_id).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_background_job failed: {exc}")
+    for record in _memory_store["background_jobs"]:
+        if record["id"] == job_id:
+            record.update(kwargs)
+            return record
+    return None
+
+
+async def get_background_job(job_id: str) -> Optional[Dict]:
+    """Fetch a single background job by ID."""
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("background_jobs").select("*").eq("id", job_id).single().execute()
+            return resp.data
+        except Exception as exc:
+            print(f"[DB] get_background_job failed: {exc}")
+    return next((j for j in _memory_store["background_jobs"] if j["id"] == job_id), None)
+
+
+async def list_background_jobs(user_id: Optional[str] = None, limit: int = 50) -> List[Dict]:
+    """List recent background jobs, optionally scoped to user_id."""
+    client = get_supabase()
+    if client:
+        try:
+            q = client.table("background_jobs").select("*")
+            if user_id:
+                q = q.eq("user_id", user_id)
+            resp = q.order("created_at", desc=True).limit(limit).execute()
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_background_jobs failed: {exc}")
+    jobs = _memory_store["background_jobs"]
+    if user_id:
+        jobs = [j for j in jobs if j.get("user_id") == user_id]
+    return sorted(jobs, key=lambda x: x.get("created_at", ""), reverse=True)[:limit]
+
+
+# ---------------------------------------------------------------------------
+# Phase B: Cases, Case Searches, Case Notes & Geocode Cache helpers
+# ---------------------------------------------------------------------------
+
+def _can_access_record(record_user_id: Optional[str], request_user_id: Optional[str]) -> bool:
+    if record_user_id is None:
+        return True
+    if request_user_id is None:
+        return False
+    return str(record_user_id) == str(request_user_id)
+
+
+def create_case(user_id: Optional[str], data: Dict[str, Any]) -> Dict:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    record = {
+        "id": str(uuid.uuid4()),
+        "user_id": user_id,
+        "title": data.get("title", "Untitled Case"),
+        "description": data.get("description", ""),
+        "status": data.get("status", "open"),
+        "priority": data.get("priority", "medium"),
+        "tags": data.get("tags", []),
+        "metadata": data.get("metadata", {}),
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("cases").insert(record).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] create_case failed: {exc}")
+    _memory_store["cases"].append(record)
+    return record
+
+
+def list_cases(
+    user_id: Optional[str],
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+) -> List[Dict]:
+    rows: Optional[List[Dict]] = None
+    client = get_supabase()
+    if client:
+        try:
+            query = client.table("cases").select("*")
+            if user_id:
+                query = query.or_(f"user_id.eq.{user_id},user_id.is.null")
+            else:
+                query = query.is_("user_id", "null")
+            if status and status != "all":
+                query = query.eq("status", status)
+            resp = query.order("updated_at", desc=True).execute()
+            rows = resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_cases failed: {exc}")
+
+    if rows is None:
+        rows = [c for c in _memory_store["cases"] if _can_access_record(c.get("user_id"), user_id)]
+        if status and status != "all":
+            rows = [c for c in rows if c.get("status") == status]
+        rows.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+
+    if q and q.strip():
+        ql = q.strip().lower()
+        rows = [
+            c for c in rows
+            if ql in (c.get("title") or "").lower()
+            or ql in (c.get("description") or "").lower()
+            or any(ql in str(t).lower() for t in (c.get("tags") or []))
+        ]
+
+    # Enrich counts
+    out = []
+    for c in rows:
+        cid = c["id"]
+        s_count = len(get_case_search_links(cid))
+        n_count = len(list_case_notes(cid, user_id))
+        out.append({**c, "search_count": s_count, "note_count": n_count})
+    return out
+
+
+def get_case(case_id: str, user_id: Optional[str]) -> Optional[Dict]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("cases").select("*").eq("id", case_id).single().execute()
+            rec = resp.data
+            if rec and _can_access_record(rec.get("user_id"), user_id):
+                return rec
+            return None
+        except Exception as exc:
+            print(f"[DB] get_case failed: {exc}")
+    rec = next((c for c in _memory_store["cases"] if c["id"] == case_id), None)
+    if rec and _can_access_record(rec.get("user_id"), user_id):
+        return rec
+    return None
+
+
+def update_case(case_id: str, user_id: Optional[str], updates: Dict[str, Any]) -> Optional[Dict]:
+    existing = get_case(case_id, user_id)
+    if not existing:
+        return None
+    clean = {k: v for k, v in updates.items() if v is not None}
+    clean["updated_at"] = datetime.now(timezone.utc).isoformat()
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("cases").update(clean).eq("id", case_id).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_case failed: {exc}")
+    for c in _memory_store["cases"]:
+        if c["id"] == case_id:
+            c.update(clean)
+            return c
+    return None
+
+
+def delete_case(case_id: str, user_id: Optional[str]) -> bool:
+    existing = get_case(case_id, user_id)
+    if not existing:
+        return False
+    client = get_supabase()
+    if client:
+        try:
+            client.table("cases").delete().eq("id", case_id).execute()
+            return True
+        except Exception as exc:
+            print(f"[DB] delete_case failed: {exc}")
+    _memory_store["cases"] = [c for c in _memory_store["cases"] if c["id"] != case_id]
+    _memory_store["case_searches"] = [cs for cs in _memory_store["case_searches"] if cs["case_id"] != case_id]
+    _memory_store["case_notes"] = [cn for cn in _memory_store["case_notes"] if cn["case_id"] != case_id]
+    return True
+
+
+def get_case_search_links(case_id: str) -> List[Dict]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("case_searches")
+                .select("*")
+                .eq("case_id", case_id)
+                .order("added_at", desc=True)
+                .execute()
+            )
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] get_case_search_links failed: {exc}")
+    links = [cs for cs in _memory_store["case_searches"] if cs["case_id"] == case_id]
+    links.sort(key=lambda x: x.get("added_at", ""), reverse=True)
+    return links
+
+
+def attach_search_to_case(
+    case_id: str, search_id: str, user_id: Optional[str], notes: str = ""
+) -> Optional[Dict]:
+    if not get_case(case_id, user_id):
+        return None
+    record = {
+        "case_id": case_id,
+        "search_id": search_id,
+        "added_by": user_id,
+        "notes": notes,
+        "added_at": datetime.now(timezone.utc).isoformat(),
+    }
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("case_searches").upsert(record, on_conflict="case_id,search_id").execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] attach_search_to_case failed: {exc}")
+    for cs in _memory_store["case_searches"]:
+        if cs["case_id"] == case_id and cs["search_id"] == search_id:
+            cs.update(record)
+            return cs
+    _memory_store["case_searches"].append(record)
+    return record
+
+
+def detach_search_from_case(case_id: str, search_id: str, user_id: Optional[str]) -> bool:
+    if not get_case(case_id, user_id):
+        return False
+    client = get_supabase()
+    if client:
+        try:
+            client.table("case_searches").delete().eq("case_id", case_id).eq("search_id", search_id).execute()
+            return True
+        except Exception as exc:
+            print(f"[DB] detach_search_from_case failed: {exc}")
+    before = len(_memory_store["case_searches"])
+    _memory_store["case_searches"] = [
+        cs for cs in _memory_store["case_searches"]
+        if not (cs["case_id"] == case_id and cs["search_id"] == search_id)
+    ]
+    return len(_memory_store["case_searches"]) < before
+
+
+def get_case_searches(case_id: str, user_id: Optional[str]) -> List[Dict]:
+    if not get_case(case_id, user_id):
+        return []
+    links = get_case_search_links(case_id)
+    out = []
+    for lk in links:
+        s = get_search(lk["search_id"])
+        if s:
+            out.append({**s, "case_notes": lk.get("notes", ""), "added_at": lk.get("added_at")})
+    return out
+
+
+def get_cases_for_search(search_id: str, user_id: Optional[str]) -> List[Dict]:
+    client = get_supabase()
+    case_ids: List[str] = []
+    if client:
+        try:
+            resp = client.table("case_searches").select("case_id").eq("search_id", search_id).execute()
+            case_ids = [r["case_id"] for r in (resp.data or [])]
+        except Exception as exc:
+            print(f"[DB] get_cases_for_search failed: {exc}")
+    else:
+        case_ids = [cs["case_id"] for cs in _memory_store["case_searches"] if cs["search_id"] == search_id]
+    cases = []
+    for cid in case_ids:
+        c = get_case(cid, user_id)
+        if c:
+            cases.append(c)
+    return cases
+
+
+def list_case_notes(case_id: str, user_id: Optional[str]) -> List[Dict]:
+    if not get_case(case_id, user_id):
+        return []
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("case_notes")
+                .select("*")
+                .eq("case_id", case_id)
+                .order("pinned", desc=True)
+                .order("updated_at", desc=True)
+                .execute()
+            )
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_case_notes failed: {exc}")
+    notes = [n for n in _memory_store["case_notes"] if n["case_id"] == case_id]
+    notes.sort(key=lambda x: (bool(x.get("pinned")), x.get("updated_at", "")), reverse=True)
+    return notes
+
+
+def create_case_note(case_id: str, user_id: Optional[str], data: Dict[str, Any]) -> Optional[Dict]:
+    if not get_case(case_id, user_id):
+        return None
+    now_iso = datetime.now(timezone.utc).isoformat()
+    record = {
+        "id": str(uuid.uuid4()),
+        "case_id": case_id,
+        "user_id": user_id,
+        "title": data.get("title", "Analyst Note"),
+        "content": data.get("content", ""),
+        "pinned": bool(data.get("pinned", False)),
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("case_notes").insert(record).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] create_case_note failed: {exc}")
+    _memory_store["case_notes"].append(record)
+    return record
+
+
+def update_case_note(
+    case_id: str, note_id: str, user_id: Optional[str], updates: Dict[str, Any]
+) -> Optional[Dict]:
+    if not get_case(case_id, user_id):
+        return None
+    clean = {k: v for k, v in updates.items() if v is not None}
+    clean["updated_at"] = datetime.now(timezone.utc).isoformat()
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("case_notes")
+                .update(clean)
+                .eq("id", note_id)
+                .eq("case_id", case_id)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_case_note failed: {exc}")
+    for n in _memory_store["case_notes"]:
+        if n["id"] == note_id and n["case_id"] == case_id:
+            n.update(clean)
+            return n
+    return None
+
+
+def delete_case_note(case_id: str, note_id: str, user_id: Optional[str]) -> bool:
+    if not get_case(case_id, user_id):
+        return False
+    client = get_supabase()
+    if client:
+        try:
+            client.table("case_notes").delete().eq("id", note_id).eq("case_id", case_id).execute()
+            return True
+        except Exception as exc:
+            print(f"[DB] delete_case_note failed: {exc}")
+    before = len(_memory_store["case_notes"])
+    _memory_store["case_notes"] = [
+        n for n in _memory_store["case_notes"] if not (n["id"] == note_id and n["case_id"] == case_id)
+    ]
+    return len(_memory_store["case_notes"]) < before
+
+
+def get_geocode_cache(query_key: str) -> Optional[Dict]:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("geocode_cache")
+                .select("*")
+                .eq("query_key", query_key)
+                .gt("expires_at", now_iso)
+                .limit(1)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] get_geocode_cache failed: {exc}")
+    entry = _memory_store["geocode_cache"].get(query_key)
+    if entry and entry.get("expires_at", "") > now_iso:
+        return entry
+    return None
+
+
+def set_geocode_cache(entry: Dict[str, Any]) -> Dict[str, Any]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("geocode_cache").upsert(entry, on_conflict="query_key").execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] set_geocode_cache failed: {exc}")
+    _memory_store["geocode_cache"][entry["query_key"]] = entry
+    return entry

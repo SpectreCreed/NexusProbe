@@ -11,6 +11,7 @@ ranked batches over the SSE event bus.
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import inspect
 import json
 import os
@@ -159,6 +160,34 @@ def is_deep_scan_active(search_id: str, handle: str) -> bool:
     return (search_id, handle.strip().lstrip("@").lower()) in _ACTIVE_DEEP_SCANS
 
 
+_current_search_id: ContextVar[Optional[str]] = ContextVar("_current_search_id", default=None)
+
+
+def _emit_module_progress(
+    module: str,
+    status: str,
+    *,
+    duration_ms: Optional[int] = None,
+    findings_count: int = 0,
+    error_code: Optional[str] = None,
+) -> None:
+    sid = _current_search_id.get()
+    if not sid:
+        return
+    event_bus.publish(
+        sid,
+        "module_progress",
+        {
+            "search_id": sid,
+            "module": module,
+            "status": status,
+            "duration_ms": duration_ms,
+            "findings_count": findings_count,
+            "error_code": error_code,
+        },
+    )
+
+
 async def _run_module(
     name: str,
     coro,
@@ -170,11 +199,12 @@ async def _run_module(
 ):
     """Run an OSINT module safely, recording any exception and optional ModuleStatus."""
     started = time.perf_counter()
+    _emit_module_progress(name, "running")
     try:
         res = await coro
         duration_ms = int((time.perf_counter() - started) * 1000)
+        items_found = _count_module_items(res)
         if statuses is not None:
-            items_found = _count_module_items(res)
             statuses.append(
                 ModuleStatus(
                     module=name,
@@ -184,6 +214,7 @@ async def _run_module(
                     duration_ms=duration_ms,
                 )
             )
+        _emit_module_progress(name, "completed", duration_ms=duration_ms, findings_count=items_found)
         return res
     except asyncio.TimeoutError:
         duration_ms = int((time.perf_counter() - started) * 1000)
@@ -198,6 +229,7 @@ async def _run_module(
                     detail="Module timed out",
                 )
             )
+        _emit_module_progress(name, "error", duration_ms=duration_ms, error_code="timeout")
         return default
     except Exception as exc:
         duration_ms = int((time.perf_counter() - started) * 1000)
@@ -213,6 +245,8 @@ async def _run_module(
                     detail=str(exc)[:180],
                 )
             )
+        err_code = "rate_limited" if "429" in str(exc) or "rate limit" in str(exc).lower() else "error"
+        _emit_module_progress(name, err_code, duration_ms=duration_ms, error_code=err_code)
         return default
 
 
@@ -698,6 +732,7 @@ async def run_osint(
     sem = _get_search_semaphore()
     async with sem:
         refresh_token = set_force_refresh(force_refresh)
+        sid_token = _current_search_id.set(search_id)
         database.update_search(search_id, status="processing")
         event_bus.publish(search_id, "stage", {"stage": "wave1_started", "progress": 10})
 
@@ -1193,6 +1228,7 @@ async def run_osint(
             database.update_search(search_id, status="failed", error_message=str(exc))
             event_bus.complete(search_id, "failed", {"error": str(exc)})
         finally:
+            _current_search_id.reset(sid_token)
             reset_force_refresh(refresh_token)
 
 

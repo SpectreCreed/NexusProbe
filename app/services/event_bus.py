@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import json
 import time
 from typing import Any, AsyncIterator, Optional
+
+from app.config import settings
 
 
 @dataclass
@@ -31,6 +34,44 @@ class SearchChannel:
 class SearchEventBus:
     def __init__(self) -> None:
         self._channels: dict[str, SearchChannel] = {}
+        self._redis = None
+
+    def _get_redis(self):
+        if self._redis is None and settings.redis_url and settings.redis_url.strip():
+            try:
+                import redis.asyncio as aioredis
+
+                self._redis = aioredis.from_url(settings.redis_url.strip(), decode_responses=True)
+            except Exception:
+                self._redis = None
+        return self._redis
+
+    def _publish_redis_async(self, search_id: str, msg: SSEMessage, closed: bool = False) -> None:
+        r = self._get_redis()
+        if r is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        payload = json.dumps(
+            {
+                "seq": msg.seq,
+                "event": msg.event,
+                "data": msg.data,
+                "timestamp": msg.timestamp,
+                "closed": closed,
+            }
+        )
+
+        async def _send():
+            try:
+                await r.publish(f"nexus:scan:{search_id}", payload)
+            except Exception:
+                pass
+
+        loop.create_task(_send())
 
     def _get_or_create(self, search_id: str) -> SearchChannel:
         ch = self._channels.get(search_id)
@@ -52,6 +93,7 @@ class SearchEventBus:
         )
         ch._next_seq += 1
         ch.history.append(msg)
+        self._publish_redis_async(search_id, msg, closed=False)
 
         for q in list(ch.subscribers):
             if q.full():
@@ -67,9 +109,10 @@ class SearchEventBus:
 
     def complete(self, search_id: str, final_stage: str, payload: dict[str, Any]) -> None:
         ch = self._get_or_create(search_id)
-        self.publish(search_id, "stage", {"stage": final_stage, **payload})
+        msg = self.publish(search_id, "stage", {"stage": final_stage, **payload})
         ch.closed = True
         ch.closed_at = time.monotonic()
+        self._publish_redis_async(search_id, msg, closed=True)
         for q in list(ch.subscribers):
             if q.full():
                 try:
