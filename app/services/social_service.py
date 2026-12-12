@@ -1,5 +1,5 @@
 """
-Curated Social Service — async httpx checkers for 8 high-signal public platforms
+Curated Social Service — async httpx checkers for high-signal public platforms
 that expose structured JSON/HTML profile metadata without authwalls.
 """
 from __future__ import annotations
@@ -8,7 +8,7 @@ import asyncio
 import html
 import re
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -21,6 +21,20 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _PYPI_NAME_RE = re.compile(r'<h1[^>]*class="author-profile__name"[^>]*>(.*?)</h1>', re.DOTALL)
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _SOFT_404_MARKERS = ("page not found", "404", "sign in", "log in", "just a moment", "access denied")
+_META_CONTENT_RE = re.compile(
+    r'<meta\s+(?:property|name)=["\'](?P<key>og:[^"\']+|og:[^"\']+)["\']\s+content=["\'](?P<val>[^"\']+)["\']'
+    r'|<meta\s+content=["\'](?P<val2>[^"\']+)["\']\s+(?:property|name)=["\'](?P<key2>og:[^"\']+)["\']',
+    re.IGNORECASE,
+)
+_LINK_CANONICAL_RE = re.compile(
+    r'<link\s+rel=["\']canonical["\']\s+href=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+_YT_CHANNEL_PATH_RE = re.compile(
+    r"youtube\.com/(?:@(?P<handle>[\w.-]+)|channel/(?P<channel>UC[\w-]+)|c/(?P<custom>[\w.-]+)|user/(?P<user>[\w.-]+))",
+    re.IGNORECASE,
+)
+_YT_INCONCLUSIVE_MARKERS = ("before you continue", "consent.youtube", "just a moment", "unusual traffic")
 
 
 def _is_soft_404_html(html_text: str) -> bool:
@@ -44,6 +58,87 @@ _FREEMAIL_DOMAINS = {
     "protonmail.com",
     "aol.com",
 }
+
+
+def _extract_og_tags(html_text: str) -> dict[str, str]:
+    tags: dict[str, str] = {}
+    for m in _META_CONTENT_RE.finditer(html_text[:65536]):
+        key = (m.group("key") or m.group("key2") or "").lower()
+        val = m.group("val") or m.group("val2") or ""
+        if key.startswith("og:"):
+            tags[key] = unquote(val).strip()
+    return tags
+
+
+def _youtube_page_inconclusive(html_text: str) -> bool:
+    low = html_text[:8192].lower()
+    if any(marker in low for marker in _YT_INCONCLUSIVE_MARKERS):
+        return True
+    return _is_soft_404_html(html_text)
+
+
+def parse_youtube_channel_html(
+    html_text: str,
+    requested_handle: str,
+) -> Optional[SocialProfile]:
+    """
+    Parse a public YouTube @handle page. Used by the live checker and unit tests.
+    """
+    if _youtube_page_inconclusive(html_text):
+        return None
+    og = _extract_og_tags(html_text)
+    canonical_m = _LINK_CANONICAL_RE.search(html_text[:65536])
+    profile_url = og.get("og:url") or (canonical_m.group(1) if canonical_m else None)
+    if not profile_url or "youtube.com" not in profile_url.lower():
+        return None
+    path_m = _YT_CHANNEL_PATH_RE.search(profile_url)
+    if not path_m:
+        return None
+    handle = requested_handle.strip().lstrip("@")
+    handle_low = handle.lower()
+    slug = path_m.group("handle") or path_m.group("custom") or path_m.group("user")
+    is_handle_match = slug is not None and slug.lower() == handle_low
+    is_channel_id = bool(path_m.group("channel"))
+    if not is_handle_match and not is_channel_id:
+        return None
+    title = og.get("og:title") or ""
+    if title and any(m in title.lower() for m in ("not found", "404", "unavailable")):
+        return None
+    display = title.split(" - YouTube")[0].strip() if title else handle
+    username = slug or path_m.group("channel") or handle
+    return SocialProfile(
+        platform="YouTube",
+        username=username,
+        url=profile_url.split("?")[0].rstrip("/"),
+        display_name=display or username,
+        avatar_url=og.get("og:image"),
+        confidence=ConfidenceLevel.MEDIUM,
+        source="social_service",
+        metadata={"existence_confirmed": True},
+    )
+
+
+async def _check_youtube(
+    client: httpx.AsyncClient,
+    username: str,
+    confidence: ConfidenceLevel,
+    source_pivot: str,
+) -> Optional[SocialProfile]:
+    handle = username.strip().lstrip("@")
+    if not handle:
+        return None
+    resp = await client.get(
+        f"https://www.youtube.com/@{quote(handle)}",
+        headers={"User-Agent": _USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+    )
+    if resp.status_code != 200:
+        return None
+    profile = parse_youtube_channel_html(resp.text, handle)
+    if not profile:
+        return None
+    profile.confidence = confidence
+    profile.source_pivot = source_pivot
+    return profile
 
 
 def _clean_html(raw: Optional[str]) -> Optional[str]:
@@ -367,6 +462,7 @@ async def check_social_profiles(
                 _safe_run(_check_npm(client, username, conf, source)),
                 _safe_run(_check_pypi(client, username, conf, source)),
                 _safe_run(_check_mastodon(client, username, conf, source, domain=domain)),
+                _safe_run(_check_youtube(client, username, conf, source)),
             ])
         results = await asyncio.gather(*tasks)
 

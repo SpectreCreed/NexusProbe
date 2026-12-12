@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import List, Optional
-from urllib.parse import quote_plus
+from typing import List, Optional, Set
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 import httpx
 
 from app.config import settings
-from app.models import DorkResult, PhoneResult
+from app.models import ConfidenceLevel, DorkResult, PhoneResult, SocialProfile
 from app.services.cache import cached_call
 
 _MOJEEK_URL = "https://www.mojeek.com/search?q={query}"
@@ -372,5 +372,215 @@ async def fetch_dork_results(
         _execute,
         serialize=lambda items: [i.model_dump(mode="json") for i in items],
         deserialize=lambda raw: [DorkResult.model_validate(i) for i in raw],
+        should_cache=lambda items: len(items) > 0,
+    )
+
+
+_YT_PROFILE_PATH_RE = re.compile(
+    r"youtube\.com/(?:@(?P<handle>[\w.-]+)|channel/(?P<channel>UC[\w-]+)|c/(?P<custom>[\w.-]+)|user/(?P<user>[\w.-]+))",
+    re.IGNORECASE,
+)
+_YT_REJECT_PATH = re.compile(
+    r"youtube\.com/(?:watch|shorts|playlist|results|feed|post|live)",
+    re.IGNORECASE,
+)
+_INSTAGRAM_RESERVED = frozenset(
+    {
+        "p",
+        "reel",
+        "reels",
+        "stories",
+        "explore",
+        "accounts",
+        "login",
+        "directory",
+        "tv",
+        "tags",
+        "about",
+        "legal",
+    }
+)
+_FACEBOOK_RESERVED = frozenset(
+    {
+        "groups",
+        "watch",
+        "events",
+        "marketplace",
+        "photos",
+        "login",
+        "share",
+        "sharer",
+        "people",
+        "pages",
+        "gaming",
+        "reel",
+        "stories",
+    }
+)
+
+
+def _norm_url_host(host: str) -> str:
+    h = (host or "").lower()
+    if h.startswith("www."):
+        return h[4:]
+    if h.startswith("m."):
+        return h[2:]
+    return h
+
+
+def build_major_social_serp_queries(
+    username: Optional[str] = None,
+    full_name: Optional[str] = None,
+) -> list[tuple[str, str]]:
+    """Reserved SERP queries for YouTube / Instagram / Facebook (not subject to the 7-query cap)."""
+    queries: list[tuple[str, str]] = []
+    if username:
+        handle = username.strip().lstrip("@")
+        if handle:
+            queries.append(
+                (
+                    f"(site:youtube.com/@{handle} OR site:instagram.com/{handle} OR site:facebook.com/{handle})",
+                    "major_social_handle",
+                )
+            )
+    if full_name:
+        name = full_name.strip()
+        if name:
+            queries.append(
+                (
+                    f'"{name}" (site:youtube.com OR site:instagram.com OR site:facebook.com)',
+                    "major_social_name",
+                )
+            )
+    return queries[:2]
+
+
+def parse_major_social_profile_url(
+    url: str,
+    *,
+    known_handles: Optional[Set[str]] = None,
+    serp_title: Optional[str] = None,
+) -> Optional[SocialProfile]:
+    """Map a SERP result URL to a SocialProfile when the path is a public profile."""
+    handles = {h.strip().lstrip("@").lower() for h in (known_handles or set()) if h}
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return None
+    host = _norm_url_host(parsed.netloc)
+    if not host:
+        return None
+    path = unquote(parsed.path or "")
+    full_url = f"https://{host}{path}".rstrip("/")
+    existence_confirmed = False
+    platform: Optional[str] = None
+    profile_username: Optional[str] = None
+
+    if host in ("youtube.com", "youtu.be"):
+        if _YT_REJECT_PATH.search(url):
+            return None
+        if host == "youtu.be":
+            return None
+        m = _YT_PROFILE_PATH_RE.search(url)
+        if not m:
+            return None
+        profile_username = m.group("handle") or m.group("custom") or m.group("user") or m.group("channel")
+        platform = "YouTube"
+        if profile_username and profile_username.lower() in handles:
+            existence_confirmed = True
+    elif host == "instagram.com":
+        segments = [s for s in path.split("/") if s]
+        if len(segments) != 1:
+            return None
+        slug = segments[0]
+        if slug.lower() in _INSTAGRAM_RESERVED or "." in slug:
+            return None
+        profile_username = slug
+        platform = "Instagram"
+        if slug.lower() in handles:
+            existence_confirmed = True
+    elif host == "facebook.com":
+        segments = [s for s in path.split("/") if s]
+        if not segments:
+            return None
+        if segments[0].lower() == "profile.php":
+            q = parse_qs(parsed.query or "")
+            ids = q.get("id") or []
+            if not ids or not str(ids[0]).isdigit():
+                return None
+            profile_username = f"id{ids[0]}"
+            platform = "Facebook"
+        else:
+            slug = segments[0]
+            if slug.lower() in _FACEBOOK_RESERVED:
+                return None
+            profile_username = slug
+            platform = "Facebook"
+            if slug.lower() in handles:
+                existence_confirmed = True
+    else:
+        return None
+
+    if not platform or not profile_username:
+        return None
+
+    display = (serp_title or "").strip() or profile_username
+    confidence = ConfidenceLevel.MEDIUM if existence_confirmed else ConfidenceLevel.LOW
+    return SocialProfile(
+        platform=platform,
+        username=profile_username,
+        url=full_url,
+        display_name=display,
+        confidence=confidence,
+        source="social_serp",
+        source_pivot="major_social_serp",
+        metadata={"existence_confirmed": existence_confirmed} if existence_confirmed else {},
+    )
+
+
+async def fetch_major_social_serp_profiles(
+    username: Optional[str] = None,
+    full_name: Optional[str] = None,
+    known_handles: Optional[Set[str]] = None,
+) -> List[SocialProfile]:
+    """
+    Run reserved SERP queries for YouTube, Instagram, and Facebook and parse profile URLs.
+    """
+    queries = build_major_social_serp_queries(username=username, full_name=full_name)
+    if not queries:
+        return []
+
+    handles: set[str] = {h.strip().lstrip("@").lower() for h in (known_handles or set()) if h}
+    if username:
+        handles.add(username.strip().lstrip("@").lower())
+    cache_target = "|".join(q for q, _ in queries) + "|" + ",".join(sorted(handles))
+
+    async def _execute() -> List[SocialProfile]:
+        profiles: List[SocialProfile] = []
+        seen_urls: set[str] = set()
+        using_paid_api = bool(
+            settings.brave_search_api_key or settings.serpapi_api_key or settings.serper_api_key
+        )
+        async with httpx.AsyncClient() as client:
+            for query, source in queries:
+                results = await _run_single_query(client, query, source)
+                for r in results:
+                    prof = parse_major_social_profile_url(
+                        r.url,
+                        known_handles=handles,
+                        serp_title=r.title,
+                    )
+                    if prof and prof.url not in seen_urls:
+                        seen_urls.add(prof.url)
+                        profiles.append(prof)
+                await asyncio.sleep(0.15 if using_paid_api else 0.5)
+        return profiles
+
+    return await cached_call(
+        "major_social_serp",
+        cache_target,
+        _execute,
+        serialize=lambda items: [i.model_dump(mode="json") for i in items],
+        deserialize=lambda raw: [SocialProfile.model_validate(i) for i in raw],
         should_cache=lambda items: len(items) > 0,
     )

@@ -42,7 +42,7 @@ from app.models import (
 )
 from app.services.cache import reset_force_refresh, set_force_refresh
 from app.services.domain_service import fetch_domain_intel
-from app.services.dork_service import fetch_dork_results
+from app.services.dork_service import fetch_dork_results, fetch_major_social_serp_profiles
 from app.services.event_bus import event_bus
 from app.services.github_service import fetch_github_profile
 from app.services.google_service import fetch_google_ecosystem
@@ -972,6 +972,22 @@ async def run_osint(
                     PublicRecordsResult(),
                     errors,
                 )
+            major_social_handles: set[str] = set()
+            for cand_u, _, _ in wave2_social_candidates:
+                major_social_handles.add(cand_u.strip().lstrip("@").lower())
+            if top_username:
+                major_social_handles.add(top_username.strip().lstrip("@").lower())
+            if top_username or primary_name:
+                wave2_tasks["major_social_serp"] = _run_module(
+                    "major_social_serp",
+                    fetch_major_social_serp_profiles(
+                        username=top_username,
+                        full_name=primary_name,
+                        known_handles=major_social_handles,
+                    ),
+                    [],
+                    errors,
+                )
             if wave2_social_candidates:
                 wave2_tasks["social"] = _run_module(
                     "social",
@@ -1008,6 +1024,8 @@ async def run_osint(
                 public_records_result = wave2_map["public_records"]
             if "social" in wave2_map:
                 social_profiles = merge_social_profiles(social_profiles, wave2_map["social"])
+            if "major_social_serp" in wave2_map:
+                social_profiles = merge_social_profiles(social_profiles, wave2_map["major_social_serp"])
             if "keybase" in wave2_map and wave2_map["keybase"].found:
                 keybase_result = wave2_map["keybase"]
             if "github_fallback" in wave2_map and wave2_map["github_fallback"].found:

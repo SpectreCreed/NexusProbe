@@ -304,6 +304,10 @@ async def resolve_entities(
             score += 0.30
             reasons.append("Exact handle match")
 
+        if sp.metadata.get("existence_confirmed") and uname_low in known_usernames:
+            score += 0.20
+            reasons.append("Public profile URL confirmed")
+
         # 5. Short / common handle penalty (-0.30)
         if not has_corroboration and (len(uname_low) < 5 or uname_low in _COMMON_HANDLES):
             score -= 0.30

@@ -22,7 +22,7 @@ import {
   faTiktok, faSlack, faTrello, faWhatsapp, faTelegram, faSkype, faAmazon,
   faApple, faGoogle, faMicrosoft, faSteam, faGitlab, faBitbucket,
   faStackOverflow, faQuora, faFlickr, faPatreon, faSoundcloud, faVimeoV,
-  faDropbox, faDuolingo,
+  faDropbox, faDuolingo, faYoutube, faInstagram, faFacebook,
 } from "@fortawesome/free-brands-svg-icons";
 
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -40,6 +40,7 @@ const faBrandsMap: Record<string, any> = {
   gitlab: faGitlab, bitbucket: faBitbucket, stackoverflow: faStackOverflow, quora: faQuora,
   flickr: faFlickr, patreon: faPatreon, soundcloud: faSoundcloud,
   dropbox: faDropbox, duolingo: faDuolingo,
+  youtube: faYoutube, instagram: faInstagram, facebook: faFacebook,
 };
 
 const getPlatformIcon = (platform: string) => {

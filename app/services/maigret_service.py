@@ -42,7 +42,11 @@ CURATED_PLATFORMS_LOWER = {
     "npmjs",
     "pypi",
     "mastodon",
+    "youtube",
 }
+
+# Maigret sites to include even when outside top N (if not disabled in Maigret DB).
+_MAJORSOCIAL_MAIGRET_PIN = ("instagram", "facebook")
 
 _PIVOT_ID_KEYS = {
     "twitter_username": "twitter",
@@ -90,6 +94,39 @@ async def warm_up_maigret_db() -> None:
         print(f"[Maigret] Warm-up failed (non-fatal): {exc}")
 
 
+def _pin_major_social_maigret_sites(
+    db: Any,
+    ranked_sites: dict[str, Any],
+    filtered_items: list[tuple[str, Any]],
+) -> list[tuple[str, Any]]:
+    """Append enabled Instagram/Facebook Maigret sites missing from the top-N slice."""
+    included_lower = {name.strip().lower() for name, _ in filtered_items}
+    ranked_lower = {name.strip().lower() for name in ranked_sites}
+    all_sites: dict[str, Any] = getattr(db, "sites", None) or {}
+    out = list(filtered_items)
+    for pin in _MAJORSOCIAL_MAIGRET_PIN:
+        if pin in included_lower:
+            continue
+        match_name: Optional[str] = None
+        match_site: Any = None
+        for name, site in all_sites.items():
+            low = name.strip().lower()
+            if low != pin and not low.startswith(f"{pin} "):
+                continue
+            if getattr(site, "disabled", False):
+                continue
+            match_name, match_site = name, site
+            break
+        if match_name is None:
+            continue
+        # Already covered by the top-N slice; only pin when ranked outside that slice.
+        if match_name.strip().lower() in ranked_lower:
+            continue
+        out.append((match_name, match_site))
+        included_lower.add(match_name.strip().lower())
+    return out
+
+
 def merge_social_profiles(
     existing: list[SocialProfile],
     incoming: list[SocialProfile],
@@ -111,6 +148,10 @@ def merge_social_profiles(
         cur = merged.get(k)
         if cur is None:
             merged[k] = profile
+        elif profile.source == "social_service":
+            merged[k] = profile
+        elif cur.source == "social_service":
+            pass
         elif cur.source == "maigret" and profile.source != "maigret":
             merged[k] = profile
         elif cur.source != "maigret" and profile.source == "maigret" and profile.extracted_fields:
@@ -236,6 +277,7 @@ async def scan_username_maigret(
         for name, site in ranked_sites.items()
         if name.strip().lower() not in CURATED_PLATFORMS_LOWER
     ]
+    filtered_items = _pin_major_social_maigret_sites(db, ranked_sites, filtered_items)
 
     if not filtered_items:
         return [], []
