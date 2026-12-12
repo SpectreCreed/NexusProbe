@@ -90,6 +90,23 @@ class Settings(BaseSettings):
     def effective_optout_pepper(self) -> str:
         return self.optout_pepper.strip() or self.app_secret_key
 
+    # Phase D: Vault, Watchlists, Alerts & Developer Platform
+    nexus_vault_key: Optional[str] = None
+    watchlist_max_per_user: int = 25
+    watchlist_max_consecutive_failures: int = 5
+    watchlist_jitter_max_seconds: int = 900
+    watchlist_cron_batch_size: int = 25
+    watchlist_concurrency: int = 3
+    alert_max_retries: int = 3
+    alert_http_timeout_seconds: float = 10.0
+    alert_allow_http_in_dev: bool = False
+    smtp_use_tls: bool = True
+    api_key_max_per_user: int = 10
+    api_key_env_prefix: str = "nxp_live_"
+    openai_api_key: Optional[str] = None
+    anthropic_api_key: Optional[str] = None
+    openrouter_api_key: Optional[str] = None
+
     # CORS (comma-separated origins)
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 

@@ -217,8 +217,50 @@ async def enqueue_background_job(
     return job
 
 
+async def run_due_watchlists_task(ctx: dict[str, Any]) -> dict[str, Any]:
+    from app.services.watchlist_service import run_due_watchlists
+
+    return await run_due_watchlists(limit=settings.watchlist_cron_batch_size)
+
+
+async def run_single_watchlist_task(
+    ctx: dict[str, Any], watchlist_id: str, triggered_by: str = "manual"
+) -> dict[str, Any]:
+    from app.services.watchlist_service import execute_watchlist_run
+
+    return await execute_watchlist_run(watchlist_id, triggered_by=triggered_by)
+
+
+async def enqueue_watchlist_run(watchlist_id: str) -> str:
+    pool = await get_arq_pool()
+    if pool is not None:
+        try:
+            job = await pool.enqueue_job("run_single_watchlist_task", watchlist_id, "manual")
+            return str(job.job_id) if job else watchlist_id
+        except Exception:
+            pass
+    from app.services.watchlist_service import execute_watchlist_run
+
+    asyncio.create_task(execute_watchlist_run(watchlist_id, triggered_by="manual"))
+    return watchlist_id
+
+
+try:
+    from arq.cron import cron as _arq_cron
+    _WATCHLIST_CRON = [_arq_cron(run_due_watchlists_task, minute={0, 15, 30, 45})]
+except Exception:
+    _WATCHLIST_CRON = []
+
+
 class WorkerSettings:
-    functions = [run_bulk_batch_task, run_pivot_deep_scan_task, run_graph_pivot_task]
+    functions = [
+        run_bulk_batch_task,
+        run_pivot_deep_scan_task,
+        run_graph_pivot_task,
+        run_due_watchlists_task,
+        run_single_watchlist_task,
+    ]
+    cron_jobs = _WATCHLIST_CRON
     if settings.redis_url and settings.redis_url.strip():
         redis_settings = _parse_redis_settings(settings.redis_url.strip())
     max_jobs = 10

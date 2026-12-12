@@ -29,6 +29,10 @@ _memory_store: Dict[str, List[Dict]] = {
     "remediation_items": {},  # Phase C: item_id -> dict
     "shared_reports": {},  # Phase C: share_id -> dict
     "report_branding": {},  # Phase C: user_id -> dict
+    "alert_channels": {},  # Phase D: channel_id -> dict
+    "alert_deliveries": [],  # Phase D: delivery log dicts
+    "api_keys": {},  # Phase D: key_id -> dict
+    "user_provider_keys": {},  # Phase D: (user_id, provider) -> dict
 }
 
 _supabase_client = None
@@ -948,3 +952,516 @@ def upsert_report_branding(user_id: Optional[str], config: Dict[str, Any]) -> Di
             print(f"[DB] upsert_report_branding failed: {exc}")
     _memory_store["report_branding"][uid] = row
     return row
+
+
+# ---------------------------------------------------------------------------
+# Phase D: Watchlists, Alert Channels, Deliveries, API Keys & BYOK
+# ---------------------------------------------------------------------------
+
+def list_watchlists(user_id: Optional[str]) -> List[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("watchlists")
+                .select("*")
+                .eq("user_id", uid)
+                .order("created_at", desc=True)
+                .execute()
+            )
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_watchlists failed: {exc}")
+    rows = [w for w in _memory_store["watchlists"] if w.get("user_id") == uid]
+    rows.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return rows
+
+
+def count_watchlists(user_id: Optional[str]) -> int:
+    return len(list_watchlists(user_id))
+
+
+def get_watchlist(watchlist_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    client = get_supabase()
+    if client:
+        try:
+            q = client.table("watchlists").select("*").eq("id", watchlist_id)
+            if user_id is not None:
+                q = q.eq("user_id", _effective_uid(user_id))
+            resp = q.limit(1).execute()
+            if resp.data:
+                return resp.data[0]
+            return None
+        except Exception as exc:
+            print(f"[DB] get_watchlist failed: {exc}")
+    for w in _memory_store["watchlists"]:
+        if w["id"] == watchlist_id:
+            if user_id is not None and w.get("user_id") != _effective_uid(user_id):
+                return None
+            return w
+    return None
+
+
+def create_watchlist(record: Dict[str, Any]) -> Dict[str, Any]:
+    uid = _effective_uid(record.get("user_id"))
+    tval = str(record.get("target_value") or "").strip().lower()
+    ttype = str(record.get("target_type") or "email")
+    for existing in list_watchlists(uid):
+        if (
+            existing.get("target_type") == ttype
+            and str(existing.get("target_value") or "").strip().lower() == tval
+        ):
+            raise ValueError("Target is already on your watchlist.")
+
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("watchlists").insert(record).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            if "duplicate" in str(exc).lower() or "23505" in str(exc):
+                raise ValueError("Target is already on your watchlist.")
+            print(f"[DB] create_watchlist failed: {exc}")
+    _memory_store["watchlists"].append(record)
+    return record
+
+
+def update_watchlist(
+    watchlist_id: str, user_id: Optional[str], patch: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    patch = {**patch, "updated_at": datetime.now(timezone.utc).isoformat()}
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("watchlists")
+                .update(patch)
+                .eq("id", watchlist_id)
+                .eq("user_id", uid)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_watchlist failed: {exc}")
+    for w in _memory_store["watchlists"]:
+        if w["id"] == watchlist_id and w.get("user_id") == uid:
+            w.update(patch)
+            return w
+    return None
+
+
+def update_watchlist_system(watchlist_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    patch = {**patch, "updated_at": datetime.now(timezone.utc).isoformat()}
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("watchlists").update(patch).eq("id", watchlist_id).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_watchlist_system failed: {exc}")
+    for w in _memory_store["watchlists"]:
+        if w["id"] == watchlist_id:
+            w.update(patch)
+            return w
+    return None
+
+
+def delete_watchlist(watchlist_id: str, user_id: Optional[str]) -> bool:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("watchlists")
+                .delete()
+                .eq("id", watchlist_id)
+                .eq("user_id", uid)
+                .execute()
+            )
+            return bool(resp.data)
+        except Exception as exc:
+            print(f"[DB] delete_watchlist failed: {exc}")
+    before = len(_memory_store["watchlists"])
+    _memory_store["watchlists"] = [
+        w for w in _memory_store["watchlists"]
+        if not (w["id"] == watchlist_id and w.get("user_id") == uid)
+    ]
+    return len(_memory_store["watchlists"]) < before
+
+
+def get_due_watchlists(now_iso: str, limit: int = 25) -> List[Dict[str, Any]]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("watchlists")
+                .select("*")
+                .eq("is_active", True)
+                .lte("next_run_at", now_iso)
+                .order("next_run_at", desc=False)
+                .limit(limit)
+                .execute()
+            )
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] get_due_watchlists failed: {exc}")
+    due = [
+        w for w in _memory_store["watchlists"]
+        if w.get("is_active", True) and str(w.get("next_run_at") or "") <= now_iso
+    ]
+    due.sort(key=lambda x: str(x.get("next_run_at") or ""))
+    return due[:limit]
+
+
+def list_alert_channels(user_id: Optional[str], active_only: bool = False) -> List[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            q = client.table("alert_channels").select("*").eq("user_id", uid)
+            if active_only:
+                q = q.eq("is_active", True)
+            resp = q.order("created_at", desc=True).execute()
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_alert_channels failed: {exc}")
+    rows = [c for c in _memory_store["alert_channels"].values() if c.get("user_id") == uid]
+    if active_only:
+        rows = [c for c in rows if c.get("is_active", True)]
+    rows.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return rows
+
+
+def get_alert_channel(channel_id: str, user_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("alert_channels")
+                .select("*")
+                .eq("id", channel_id)
+                .eq("user_id", uid)
+                .limit(1)
+                .execute()
+            )
+            return resp.data[0] if resp.data else None
+        except Exception as exc:
+            print(f"[DB] get_alert_channel failed: {exc}")
+    c = _memory_store["alert_channels"].get(channel_id)
+    return c if c and c.get("user_id") == uid else None
+
+
+def create_alert_channel(record: Dict[str, Any]) -> Dict[str, Any]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("alert_channels").insert(record).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] create_alert_channel failed: {exc}")
+    _memory_store["alert_channels"][record["id"]] = record
+    return record
+
+
+def update_alert_channel(
+    channel_id: str, user_id: Optional[str], patch: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    patch = {**patch, "updated_at": datetime.now(timezone.utc).isoformat()}
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("alert_channels")
+                .update(patch)
+                .eq("id", channel_id)
+                .eq("user_id", uid)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_alert_channel failed: {exc}")
+    c = _memory_store["alert_channels"].get(channel_id)
+    if c and c.get("user_id") == uid:
+        c.update(patch)
+        return c
+    return None
+
+
+def delete_alert_channel(channel_id: str, user_id: Optional[str]) -> bool:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("alert_channels")
+                .delete()
+                .eq("id", channel_id)
+                .eq("user_id", uid)
+                .execute()
+            )
+            return bool(resp.data)
+        except Exception as exc:
+            print(f"[DB] delete_alert_channel failed: {exc}")
+    c = _memory_store["alert_channels"].get(channel_id)
+    if c and c.get("user_id") == uid:
+        del _memory_store["alert_channels"][channel_id]
+        return True
+    return False
+
+
+def create_alert_delivery(record: Dict[str, Any]) -> Dict[str, Any]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("alert_deliveries").insert(record).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] create_alert_delivery failed: {exc}")
+    _memory_store["alert_deliveries"].append(record)
+    return record
+
+
+def update_alert_delivery(delivery_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("alert_deliveries").update(patch).eq("id", delivery_id).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_alert_delivery failed: {exc}")
+    for d in _memory_store["alert_deliveries"]:
+        if d["id"] == delivery_id:
+            d.update(patch)
+            return d
+    return None
+
+
+def list_alert_deliveries(
+    user_id: Optional[str],
+    channel_id: Optional[str] = None,
+    watchlist_id: Optional[str] = None,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            q = client.table("alert_deliveries").select("*").eq("user_id", uid)
+            if channel_id:
+                q = q.eq("channel_id", channel_id)
+            if watchlist_id:
+                q = q.eq("watchlist_id", watchlist_id)
+            resp = q.order("created_at", desc=True).limit(limit).execute()
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_alert_deliveries failed: {exc}")
+    rows = [d for d in _memory_store["alert_deliveries"] if d.get("user_id") == uid]
+    if channel_id:
+        rows = [d for d in rows if d.get("channel_id") == channel_id]
+    if watchlist_id:
+        rows = [d for d in rows if d.get("watchlist_id") == watchlist_id]
+    rows.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return rows[:limit]
+
+
+def list_api_keys(user_id: Optional[str]) -> List[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("api_keys")
+                .select("*")
+                .eq("user_id", uid)
+                .order("created_at", desc=True)
+                .execute()
+            )
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_api_keys failed: {exc}")
+    rows = [k for k in _memory_store["api_keys"].values() if k.get("user_id") == uid]
+    rows.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return rows
+
+
+def count_active_api_keys(user_id: Optional[str]) -> int:
+    return sum(1 for k in list_api_keys(user_id) if not k.get("revoked_at"))
+
+
+def create_api_key(record: Dict[str, Any]) -> Dict[str, Any]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("api_keys").insert(record).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] create_api_key failed: {exc}")
+    _memory_store["api_keys"][record["id"]] = record
+    return record
+
+
+def get_api_key_by_hash(key_hash: str) -> Optional[Dict[str, Any]]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("api_keys").select("*").eq("key_hash", key_hash).limit(1).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] get_api_key_by_hash failed: {exc}")
+    return next(
+        (k for k in _memory_store["api_keys"].values() if k.get("key_hash") == key_hash),
+        None,
+    )
+
+
+def touch_api_key_last_used(key_id: str) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    client = get_supabase()
+    if client:
+        try:
+            client.table("api_keys").update({"last_used_at": now_iso}).eq("id", key_id).execute()
+            return
+        except Exception:
+            pass
+    if key_id in _memory_store["api_keys"]:
+        _memory_store["api_keys"][key_id]["last_used_at"] = now_iso
+
+
+def revoke_api_key(key_id: str, user_id: Optional[str]) -> bool:
+    uid = _effective_uid(user_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("api_keys")
+                .update({"revoked_at": now_iso})
+                .eq("id", key_id)
+                .eq("user_id", uid)
+                .execute()
+            )
+            return bool(resp.data)
+        except Exception as exc:
+            print(f"[DB] revoke_api_key failed: {exc}")
+    k = _memory_store["api_keys"].get(key_id)
+    if k and k.get("user_id") == uid:
+        k["revoked_at"] = now_iso
+        return True
+    return False
+
+
+def list_user_provider_keys(user_id: Optional[str]) -> List[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("user_provider_keys").select("*").eq("user_id", uid).execute()
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_user_provider_keys failed: {exc}")
+    return [
+        v for (u, _), v in _memory_store["user_provider_keys"].items()
+        if u == uid
+    ]
+
+
+def get_user_provider_key(user_id: Optional[str], provider: str) -> Optional[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("user_provider_keys")
+                .select("*")
+                .eq("user_id", uid)
+                .eq("provider", provider)
+                .limit(1)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] get_user_provider_key failed: {exc}")
+    return _memory_store["user_provider_keys"].get((uid, provider))
+
+
+def upsert_user_provider_key(record: Dict[str, Any]) -> Dict[str, Any]:
+    uid = _effective_uid(record.get("user_id"))
+    provider = record["provider"]
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("user_provider_keys")
+                .upsert(record, on_conflict="user_id,provider")
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] upsert_user_provider_key failed: {exc}")
+    _memory_store["user_provider_keys"][(uid, provider)] = record
+    return record
+
+
+def delete_user_provider_key(user_id: Optional[str], provider: str) -> bool:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("user_provider_keys")
+                .delete()
+                .eq("user_id", uid)
+                .eq("provider", provider)
+                .execute()
+            )
+            return bool(resp.data)
+        except Exception as exc:
+            print(f"[DB] delete_user_provider_key failed: {exc}")
+    return _memory_store["user_provider_keys"].pop((uid, provider), None) is not None
+
+
+def update_user_provider_verify_status(
+    user_id: Optional[str], provider: str, status: str, message: str
+) -> Optional[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    patch = {
+        "last_verified_at": now_iso,
+        "last_verify_status": status,
+        "last_verify_message": message,
+        "updated_at": now_iso,
+    }
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("user_provider_keys")
+                .update(patch)
+                .eq("user_id", uid)
+                .eq("provider", provider)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_user_provider_verify_status failed: {exc}")
+    rec = _memory_store["user_provider_keys"].get((uid, provider))
+    if rec:
+        rec.update(patch)
+        return rec
+    return None

@@ -39,9 +39,13 @@ from pydantic import BaseModel, EmailStr
 from app import database
 from app.config import settings
 from app.models import (
+    AlertChannelCreateRequest,
+    AlertChannelUpdateRequest,
+    ApiKeyCreateRequest,
     BulkBatchResponse,
     BulkCreateRequest,
     BulkTargetInput,
+    ByokUpsertRequest,
     CaseAttachSearchRequest,
     CaseCreate,
     CaseNoteCreate,
@@ -63,8 +67,19 @@ from app.models import (
     SearchType,
     ShareLinkCreate,
     ShareLinkMetadata,
+    WatchlistCreateRequest,
+    WatchlistUpdateRequest,
 )
-from app.services import case_service, optout, redaction_service, remediation_service, report_builder
+from app.services import (
+    alert_service,
+    case_service,
+    optout,
+    provider_context,
+    redaction_service,
+    remediation_service,
+    report_builder,
+    watchlist_service,
+)
 from app.services.bulk_service import (
     create_bulk_batch,
     export_bulk_batch_csv,
@@ -84,9 +99,24 @@ from app.services.timeline_service import (
     merge_case_timelines,
     summarize_timeline,
 )
-from app.utils.auth import extract_user_id, verify_search_access
+from app.utils.auth import (
+    ALL_API_SCOPES,
+    AuthContext,
+    extract_user_id,
+    require_scope,
+    verify_search_access,
+)
+from app.utils.crypto import (
+    build_byok_aad,
+    build_channel_aad,
+    decrypt_secret,
+    encrypt_secret,
+    generate_api_key,
+    generate_webhook_secret,
+    mask_secret,
+)
 from app.utils.rate_limit import enforce_rate_limit
-from app.worker import enqueue_background_job
+from app.worker import enqueue_background_job, enqueue_watchlist_run
 
 router = APIRouter(prefix="/api/v1", tags=["mobile-api"])
 
@@ -1480,3 +1510,396 @@ async def api_export_custom_report(
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase D: Watchlists, Alert Channels, Developer API Keys & BYOK
+# ---------------------------------------------------------------------------
+
+def _safe_channel_response(row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "channel_type": row["channel_type"],
+        "config_hint": row.get("config_hint", ""),
+        "has_signing_secret": bool(row.get("encrypted_signing_secret")),
+        "is_active": bool(row.get("is_active", True)),
+        "last_tested_at": row.get("last_tested_at"),
+        "last_test_status": row.get("last_test_status"),
+        "created_at": row.get("created_at"),
+    }
+
+
+def _safe_api_key_response(row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "key_prefix": row["key_prefix"],
+        "scopes": row.get("scopes") or [],
+        "last_used_at": row.get("last_used_at"),
+        "expires_at": row.get("expires_at"),
+        "revoked_at": row.get("revoked_at"),
+        "created_at": row.get("created_at"),
+    }
+
+
+@router.get("/watchlists", summary="List monitored watchlist targets")
+async def api_list_watchlists(ctx: AuthContext = Depends(require_scope("watchlists:read"))):
+    items = database.list_watchlists(ctx.user_id)
+    return _ok({
+        "watchlists": items,
+        "count": len(items),
+        "limit": settings.watchlist_max_per_user,
+    })
+
+
+@router.post("/watchlists", status_code=201, summary="Add a target to watchlist")
+async def api_create_watchlist(
+    body: WatchlistCreateRequest,
+    ctx: AuthContext = Depends(require_scope("watchlists:write")),
+):
+    try:
+        wl = await watchlist_service.create_user_watchlist(ctx.user_id, body)
+        return JSONResponse({"success": True, "message": "Watchlist created.", "watchlist": wl}, status_code=201)
+    except watchlist_service.QuotaExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.get("/watchlists/{watchlist_id}", summary="Get watchlist details")
+async def api_get_watchlist(
+    watchlist_id: str,
+    ctx: AuthContext = Depends(require_scope("watchlists:read")),
+):
+    wl = database.get_watchlist(watchlist_id, ctx.user_id)
+    if not wl:
+        raise HTTPException(status_code=404, detail="Watchlist not found.")
+    return _ok({"watchlist": wl})
+
+
+@router.patch("/watchlists/{watchlist_id}", summary="Update watchlist settings")
+async def api_update_watchlist(
+    watchlist_id: str,
+    body: WatchlistUpdateRequest,
+    ctx: AuthContext = Depends(require_scope("watchlists:write")),
+):
+    patch = body.model_dump(exclude_none=True)
+    if patch.get("is_active") is True:
+        patch["consecutive_failures"] = 0
+        patch["last_error"] = None
+    updated = database.update_watchlist(watchlist_id, ctx.user_id, patch)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Watchlist not found.")
+    return _ok({"watchlist": updated})
+
+
+@router.delete("/watchlists/{watchlist_id}", summary="Delete a watchlist")
+async def api_delete_watchlist(
+    watchlist_id: str,
+    ctx: AuthContext = Depends(require_scope("watchlists:write")),
+):
+    if not database.delete_watchlist(watchlist_id, ctx.user_id):
+        raise HTTPException(status_code=404, detail="Watchlist not found.")
+    return _ok({"deleted": True, "watchlist_id": watchlist_id})
+
+
+@router.post("/watchlists/{watchlist_id}/run-now", summary="Trigger immediate watchlist scan")
+async def api_run_watchlist_now(
+    watchlist_id: str,
+    sync: bool = Query(False),
+    ctx: AuthContext = Depends(require_scope("watchlists:write")),
+):
+    wl = database.get_watchlist(watchlist_id, ctx.user_id)
+    if not wl:
+        raise HTTPException(status_code=404, detail="Watchlist not found.")
+    if sync:
+        res = await watchlist_service.execute_watchlist_run(watchlist_id, triggered_by="manual")
+        return _ok({"result": res})
+    job_id = await enqueue_watchlist_run(watchlist_id)
+    return JSONResponse({"success": True, "message": "Watchlist run queued.", "job_id": job_id}, status_code=202)
+
+
+@router.get("/alerts/channels", summary="List configured alert channels")
+async def api_list_alert_channels(ctx: AuthContext = Depends(require_scope("alerts:read"))):
+    rows = database.list_alert_channels(ctx.user_id)
+    return _ok({"channels": [_safe_channel_response(r) for r in rows]})
+
+
+@router.post("/alerts/channels", status_code=201, summary="Create an alert channel")
+async def api_create_alert_channel(
+    body: AlertChannelCreateRequest,
+    ctx: AuthContext = Depends(require_scope("alerts:write")),
+):
+    from datetime import datetime, timezone
+    import uuid as _uuid
+
+    cfg = dict(body.config or {})
+    hint = ""
+    if body.channel_type == "email":
+        hint = mask_secret(str(cfg["to_email"]), visible=8)
+    else:
+        url = str(cfg.get("url") or cfg.get("webhook_url") or "")
+        try:
+            alert_service.validate_outbound_url(url)
+        except alert_service.SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        hint = mask_secret(url, visible=16)
+
+    aad = build_channel_aad(ctx.user_id, body.channel_type)
+    enc_cfg = encrypt_secret(json.dumps(cfg), aad=aad)
+
+    raw_secret = None
+    enc_secret = None
+    if body.channel_type == "webhook":
+        raw_secret = (body.signing_secret or "").strip() or generate_webhook_secret()
+        enc_secret = encrypt_secret(raw_secret, aad=aad)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    row = database.create_alert_channel({
+        "id": str(_uuid.uuid4()),
+        "user_id": ctx.user_id,
+        "name": body.name,
+        "channel_type": body.channel_type,
+        "encrypted_config": enc_cfg,
+        "config_hint": hint,
+        "encrypted_signing_secret": enc_secret,
+        "is_active": body.is_active,
+        "last_tested_at": None,
+        "last_test_status": None,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    })
+    return JSONResponse(
+        {
+            "success": True,
+            "message": "Alert channel created.",
+            "channel": _safe_channel_response(row),
+            **({"signing_secret": raw_secret} if raw_secret else {}),
+        },
+        status_code=201,
+    )
+
+
+@router.patch("/alerts/channels/{channel_id}", summary="Update an alert channel")
+async def api_update_alert_channel(
+    channel_id: str,
+    body: AlertChannelUpdateRequest,
+    ctx: AuthContext = Depends(require_scope("alerts:write")),
+):
+    existing = database.get_alert_channel(channel_id, ctx.user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Alert channel not found.")
+
+    ctype = existing["channel_type"]
+    aad = build_channel_aad(ctx.user_id, ctype)
+    patch: dict = {}
+    if body.name is not None:
+        patch["name"] = body.name
+    if body.is_active is not None:
+        patch["is_active"] = body.is_active
+    if body.config is not None:
+        if ctype != "email":
+            url = str(body.config.get("url") or body.config.get("webhook_url") or "")
+            try:
+                alert_service.validate_outbound_url(url)
+            except alert_service.SSRFBlockedError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            patch["config_hint"] = mask_secret(url, visible=16)
+        else:
+            patch["config_hint"] = mask_secret(str(body.config.get("to_email", "")), visible=8)
+        patch["encrypted_config"] = encrypt_secret(json.dumps(body.config), aad=aad)
+
+    new_secret = None
+    if body.rotate_signing_secret and ctype == "webhook":
+        new_secret = generate_webhook_secret()
+        patch["encrypted_signing_secret"] = encrypt_secret(new_secret, aad=aad)
+
+    updated = database.update_alert_channel(channel_id, ctx.user_id, patch)
+    return _ok({
+        "channel": _safe_channel_response(updated or existing),
+        **({"signing_secret": new_secret} if new_secret else {}),
+    })
+
+
+@router.delete("/alerts/channels/{channel_id}", summary="Delete an alert channel")
+async def api_delete_alert_channel(
+    channel_id: str,
+    ctx: AuthContext = Depends(require_scope("alerts:write")),
+):
+    if not database.delete_alert_channel(channel_id, ctx.user_id):
+        raise HTTPException(status_code=404, detail="Alert channel not found.")
+    return _ok({"deleted": True, "channel_id": channel_id})
+
+
+@router.post("/alerts/channels/{channel_id}/test", summary="Send a test ping to an alert channel")
+async def api_test_alert_channel(
+    channel_id: str,
+    ctx: AuthContext = Depends(require_scope("alerts:write")),
+):
+    try:
+        delivery = await alert_service.send_test_channel_ping(ctx.user_id, channel_id)
+        return _ok({"delivery": delivery})
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/alerts/deliveries", summary="List alert delivery logs")
+async def api_list_alert_deliveries(
+    channel_id: Optional[str] = Query(None),
+    watchlist_id: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    ctx: AuthContext = Depends(require_scope("alerts:read")),
+):
+    rows = database.list_alert_deliveries(
+        ctx.user_id, channel_id=channel_id, watchlist_id=watchlist_id, limit=limit
+    )
+    return _ok({"deliveries": rows})
+
+
+@router.get("/developer/api-keys", summary="List personal API keys")
+async def api_list_developer_keys(ctx: AuthContext = Depends(require_scope("developer:manage"))):
+    rows = database.list_api_keys(ctx.user_id)
+    return _ok({"api_keys": [_safe_api_key_response(r) for r in rows]})
+
+
+@router.post("/developer/api-keys", status_code=201, summary="Create a personal API key")
+async def api_create_developer_key(
+    body: ApiKeyCreateRequest,
+    ctx: AuthContext = Depends(require_scope("developer:manage")),
+):
+    from datetime import datetime, timedelta, timezone
+    import uuid as _uuid
+
+    if database.count_active_api_keys(ctx.user_id) >= settings.api_key_max_per_user:
+        raise HTTPException(status_code=429, detail="Maximum active API keys limit reached.")
+
+    invalid_scopes = [s for s in body.scopes if s not in ALL_API_SCOPES]
+    if invalid_scopes:
+        raise HTTPException(status_code=400, detail=f"Invalid scopes: {', '.join(invalid_scopes)}")
+
+    raw_key, prefix, key_hash = generate_api_key()
+    now = datetime.now(timezone.utc)
+    expires_at = (
+        (now + timedelta(days=body.expires_in_days)).isoformat()
+        if body.expires_in_days
+        else None
+    )
+    row = database.create_api_key({
+        "id": str(_uuid.uuid4()),
+        "user_id": ctx.user_id,
+        "name": body.name,
+        "key_prefix": prefix,
+        "key_hash": key_hash,
+        "scopes": body.scopes,
+        "last_used_at": None,
+        "expires_at": expires_at,
+        "revoked_at": None,
+        "created_at": now.isoformat(),
+    })
+    return JSONResponse(
+        {
+            "success": True,
+            "message": "API key created.",
+            "key": _safe_api_key_response(row),
+            "api_key": raw_key,
+        },
+        status_code=201,
+    )
+
+
+@router.delete("/developer/api-keys/{key_id}", summary="Revoke a personal API key")
+async def api_revoke_developer_key(
+    key_id: str,
+    ctx: AuthContext = Depends(require_scope("developer:manage")),
+):
+    if not database.revoke_api_key(key_id, ctx.user_id):
+        raise HTTPException(status_code=404, detail="API key not found.")
+    return _ok({"revoked": True, "key_id": key_id})
+
+
+@router.get("/settings/byok", summary="List BYOK provider key statuses")
+async def api_list_byok(ctx: AuthContext = Depends(require_scope("byok:manage"))):
+    rows = {r["provider"]: r for r in database.list_user_provider_keys(ctx.user_id)}
+    statuses = []
+    for prov in provider_context.ALL_BYOK_PROVIDERS:
+        r = rows.get(prov)
+        statuses.append({
+            "provider": prov,
+            "configured": bool(r),
+            "key_hint": r.get("key_hint") if r else None,
+            "is_active": bool(r.get("is_active", True)) if r else False,
+            "last_verified_at": r.get("last_verified_at") if r else None,
+            "last_verify_status": r.get("last_verify_status") if r else None,
+            "last_verify_message": r.get("last_verify_message") if r else None,
+        })
+    return _ok({"providers": statuses})
+
+
+@router.put("/settings/byok/{provider}", summary="Store or rotate an encrypted BYOK key")
+async def api_upsert_byok(
+    provider: str,
+    body: ByokUpsertRequest,
+    ctx: AuthContext = Depends(require_scope("byok:manage")),
+):
+    from datetime import datetime, timezone
+    import uuid as _uuid
+
+    if provider not in provider_context.ALL_BYOK_PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+
+    raw_key = body.api_key.strip()
+    enc = encrypt_secret(raw_key, aad=build_byok_aad(ctx.user_id, provider))
+    hint = mask_secret(raw_key)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    database.upsert_user_provider_key({
+        "id": str(_uuid.uuid4()),
+        "user_id": ctx.user_id,
+        "provider": provider,
+        "encrypted_key": enc,
+        "key_hint": hint,
+        "is_active": True,
+        "last_verified_at": None,
+        "last_verify_status": None,
+        "last_verify_message": None,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    })
+    return _ok({"provider": provider, "configured": True, "key_hint": hint})
+
+
+@router.delete("/settings/byok/{provider}", summary="Delete a BYOK provider key")
+async def api_delete_byok(
+    provider: str,
+    ctx: AuthContext = Depends(require_scope("byok:manage")),
+):
+    if provider not in provider_context.ALL_BYOK_PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+    database.delete_user_provider_key(ctx.user_id, provider)
+    return _ok({"provider": provider, "configured": False})
+
+
+@router.post("/settings/byok/{provider}/verify", summary="Verify a stored BYOK key live")
+async def api_verify_byok(
+    provider: str,
+    ctx: AuthContext = Depends(require_scope("byok:manage")),
+):
+    from datetime import datetime, timezone
+
+    if provider not in provider_context.ALL_BYOK_PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+    row = database.get_user_provider_key(ctx.user_id, provider)
+    if not row:
+        raise HTTPException(status_code=404, detail="Provider key not configured.")
+
+    raw_key = decrypt_secret(row["encrypted_key"], aad=build_byok_aad(ctx.user_id, provider))
+    valid, msg = await provider_context.verify_provider_key(provider, raw_key)
+    status = "valid" if valid else "invalid"
+    database.update_user_provider_verify_status(ctx.user_id, provider, status, msg)
+    return _ok({
+        "provider": provider,
+        "valid": valid,
+        "status": status,
+        "message": msg,
+        "verified_at": datetime.now(timezone.utc).isoformat(),
+    })

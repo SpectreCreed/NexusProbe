@@ -15,6 +15,10 @@ import {
   Briefcase,
   ShieldCheck,
   ShieldOff,
+  Radar,
+  Bell,
+  Key,
+  Plug,
 } from "lucide-react";
 import { useWorkspaceStore } from "@/store/useWorkspaceStore";
 import { apiFetch } from "@/lib/api";
@@ -203,6 +207,38 @@ export default function CommandPalette() {
               >
                 <ShieldOff className="w-4 h-4 text-amber-400" />
                 <span>Public Opt-Out Portal</span>
+              </Command.Item>
+              <Command.Item
+                value="Watchlists Monitoring"
+                onSelect={() => navigate("/watchlists")}
+                className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm cursor-pointer aria-selected:bg-white/10"
+              >
+                <Radar className="w-4 h-4 text-indigo-400" />
+                <span>Watchlists & Monitoring</span>
+              </Command.Item>
+              <Command.Item
+                value="Alert Channels Settings"
+                onSelect={() => navigate("/settings/alerts")}
+                className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm cursor-pointer aria-selected:bg-white/10"
+              >
+                <Bell className="w-4 h-4 text-sky-400" />
+                <span>Alert Channels & Logs</span>
+              </Command.Item>
+              <Command.Item
+                value="Developer API Keys"
+                onSelect={() => navigate("/settings/developer")}
+                className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm cursor-pointer aria-selected:bg-white/10"
+              >
+                <Key className="w-4 h-4 text-emerald-400" />
+                <span>Developer API Keys</span>
+              </Command.Item>
+              <Command.Item
+                value="BYOK Provider Integrations"
+                onSelect={() => navigate("/settings/integrations")}
+                className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm cursor-pointer aria-selected:bg-white/10"
+              >
+                <Plug className="w-4 h-4 text-purple-400" />
+                <span>BYOK Provider Integrations</span>
               </Command.Item>
             </Command.Group>
 

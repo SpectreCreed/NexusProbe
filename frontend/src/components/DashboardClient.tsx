@@ -12,6 +12,7 @@ import GeoInfraMap from "@/components/viz/GeoInfraMap";
 import AttachSearchModal from "@/components/cases/AttachSearchModal";
 import ShareLinkDialog from "@/components/share/ShareLinkDialog";
 import ReportBuilderModal from "@/components/reports/ReportBuilderModal";
+import AddToWatchlistButton from "@/components/AddToWatchlistButton";
 import { useWorkspaceStore, ModuleProgressItem } from "@/store/useWorkspaceStore";
 import { Loader } from "@/components/motion/loader";
 import { toast } from "sonner";
@@ -714,6 +715,11 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <AddToWatchlistButton
+            targetValue={displayTarget}
+            targetType={data?.target_type || "email"}
+            lastSearchId={searchId}
+          />
           <Button variant="outline" size="sm" onClick={() => router.push(`/protect/${searchId}`)} className="gap-1.5 text-xs text-emerald-300 border-emerald-500/30">
             <ShieldCheck className="w-3.5 h-3.5" /> Protect
           </Button>

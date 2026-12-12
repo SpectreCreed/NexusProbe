@@ -267,6 +267,17 @@ create policy "geocode_cache_update_all" on public.geocode_cache for update usin
 
 
 -- ─── 7. Phase C: Privacy, Compliance, Shareable Links & Report Branding ──
+create table if not exists public.opt_outs (
+  target_hash text primary key,
+  reason text,
+  verification_method text,
+  request_id uuid,
+  verified_at timestamptz default timezone('utc', now()),
+  created_at timestamptz default timezone('utc', now()) not null
+);
+
+alter table public.opt_outs enable row level security;
+
 alter table if exists public.opt_outs
   add column if not exists verification_method text,
   add column if not exists request_id uuid,
@@ -360,3 +371,96 @@ create policy "shared_reports_owner_policy" on public.shared_reports
 drop policy if exists "report_branding_owner_policy" on public.report_branding;
 create policy "report_branding_owner_policy" on public.report_branding
   for all using (user_id = 'guest' or auth.uid()::text = user_id);
+
+
+-- ─── 8. Phase D: Watchlists, Alert Channels, Deliveries, API Keys & BYOK ──
+drop policy if exists "Users can manage their own watchlist" on public.watchlists;
+drop policy if exists "Users manage own watchlists" on public.watchlists;
+
+alter table public.watchlists
+  alter column user_id type text using user_id::text,
+  alter column email drop not null;
+
+alter table public.watchlists
+  add column if not exists target_value text,
+  add column if not exists target_type text not null default 'email',
+  add column if not exists case_id uuid,
+  add column if not exists cadence text not null default 'weekly',
+  add column if not exists alert_on text not null default 'meaningful',
+  add column if not exists last_search_id uuid,
+  add column if not exists last_diff_summary jsonb not null default '{}'::jsonb,
+  add column if not exists next_run_at timestamptz not null default timezone('utc', now()),
+  add column if not exists consecutive_failures int not null default 0,
+  add column if not exists last_error text,
+  add column if not exists updated_at timestamptz not null default timezone('utc', now());
+
+create unique index if not exists idx_watchlists_user_target_unique
+  on public.watchlists (user_id, target_type, lower(target_value));
+create index if not exists idx_watchlists_due_active
+  on public.watchlists (next_run_at asc) where is_active = true;
+
+create table if not exists public.alert_channels (
+  id uuid primary key default uuid_generate_v4(),
+  user_id text not null,
+  name text not null,
+  channel_type text not null check (channel_type in ('email', 'webhook', 'slack', 'discord')),
+  encrypted_config text not null,
+  config_hint text not null default '',
+  encrypted_signing_secret text,
+  is_active boolean not null default true,
+  last_tested_at timestamptz,
+  last_test_status text,
+  created_at timestamptz not null default timezone('utc', now()),
+  updated_at timestamptz not null default timezone('utc', now())
+);
+
+create table if not exists public.alert_deliveries (
+  id uuid primary key default uuid_generate_v4(),
+  user_id text not null,
+  channel_id uuid references public.alert_channels(id) on delete cascade,
+  watchlist_id uuid references public.watchlists(id) on delete set null,
+  event_type text not null,
+  status text not null check (status in ('pending', 'sent', 'failed')),
+  attempts int not null default 0,
+  http_status int,
+  error_message text,
+  payload_preview jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default timezone('utc', now()),
+  delivered_at timestamptz
+);
+
+create table if not exists public.api_keys (
+  id uuid primary key default uuid_generate_v4(),
+  user_id text not null,
+  name text not null,
+  key_prefix text not null,
+  key_hash text not null unique,
+  scopes text[] not null default array['scans:read', 'scans:write', 'watchlists:read'],
+  last_used_at timestamptz,
+  expires_at timestamptz,
+  revoked_at timestamptz,
+  created_at timestamptz not null default timezone('utc', now())
+);
+
+create table if not exists public.user_provider_keys (
+  id uuid primary key default uuid_generate_v4(),
+  user_id text not null,
+  provider text not null check (
+    provider in ('github', 'hunter', 'apollo', 'pdl', 'serpapi', 'openai', 'anthropic', 'openrouter')
+  ),
+  encrypted_key text not null,
+  key_hint text not null,
+  is_active boolean not null default true,
+  last_verified_at timestamptz,
+  last_verify_status text,
+  last_verify_message text,
+  created_at timestamptz not null default timezone('utc', now()),
+  updated_at timestamptz not null default timezone('utc', now()),
+  unique (user_id, provider)
+);
+
+alter table public.watchlists enable row level security;
+alter table public.alert_channels enable row level security;
+alter table public.alert_deliveries enable row level security;
+alter table public.api_keys enable row level security;
+alter table public.user_provider_keys enable row level security;

@@ -869,3 +869,68 @@ class CustomReportRequest(BaseModel):
         if bool(self.search_id) == bool(self.case_id):
             raise ValueError("Provide exactly one of search_id or case_id.")
         return self
+
+
+# ---------------------------------------------------------------------------
+# Phase D: Watchlists, Alert Channels, Deliveries, API Keys & BYOK
+# ---------------------------------------------------------------------------
+
+WatchlistTargetType = Literal["email", "username", "domain", "ip", "phone", "name"]
+WatchlistCadence = Literal["daily", "weekly", "monthly"]
+AlertThreshold = Literal["any_change", "meaningful", "risk_increase"]
+AlertChannelType = Literal["email", "webhook", "slack", "discord"]
+ByokProvider = Literal[
+    "github", "hunter", "apollo", "pdl", "serpapi", "openai", "anthropic", "openrouter"
+]
+
+
+class WatchlistCreateRequest(BaseModel):
+    target_value: str = Field(..., min_length=2, max_length=320)
+    target_type: WatchlistTargetType = "email"
+    case_id: Optional[str] = None
+    cadence: WatchlistCadence = "weekly"
+    alert_on: AlertThreshold = "meaningful"
+    last_search_id: Optional[str] = None
+
+
+class WatchlistUpdateRequest(BaseModel):
+    cadence: Optional[WatchlistCadence] = None
+    alert_on: Optional[AlertThreshold] = None
+    is_active: Optional[bool] = None
+    case_id: Optional[str] = None
+
+
+class AlertChannelCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    channel_type: AlertChannelType
+    config: Dict[str, Any]
+    signing_secret: Optional[str] = None
+    is_active: bool = True
+
+    @model_validator(mode="after")
+    def _validate_config(self) -> "AlertChannelCreateRequest":
+        c = self.config or {}
+        if self.channel_type == "email" and not str(c.get("to_email") or "").strip():
+            raise ValueError("Email channel requires config.to_email.")
+        if self.channel_type == "webhook" and not str(c.get("url") or "").strip():
+            raise ValueError("Webhook channel requires config.url.")
+        if self.channel_type in ("slack", "discord") and not str(c.get("webhook_url") or "").strip():
+            raise ValueError(f"{self.channel_type} channel requires config.webhook_url.")
+        return self
+
+
+class AlertChannelUpdateRequest(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=120)
+    config: Optional[Dict[str, Any]] = None
+    is_active: Optional[bool] = None
+    rotate_signing_secret: bool = False
+
+
+class ApiKeyCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    scopes: List[str] = Field(default_factory=lambda: ["scans:read", "scans:write", "watchlists:read"])
+    expires_in_days: Optional[int] = Field(default=None, ge=1, le=3650)
+
+
+class ByokUpsertRequest(BaseModel):
+    api_key: str = Field(..., min_length=8, max_length=512)

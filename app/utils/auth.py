@@ -3,13 +3,86 @@ Shared authentication, authorization, and redirect safety helpers.
 """
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Literal, Optional, Set
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, Request
 
 from app import database
 from app.config import settings
+from app.utils.crypto import hash_api_key
+
+ALL_API_SCOPES: Set[str] = {
+    "scans:read",
+    "scans:write",
+    "watchlists:read",
+    "watchlists:write",
+    "alerts:read",
+    "alerts:write",
+}
+SESSION_ONLY_SCOPES: Set[str] = {"developer:manage", "byok:manage"}
+
+
+@dataclass
+class AuthContext:
+    user_id: str
+    auth_method: Literal["jwt", "api_key", "guest"]
+    scopes: Set[str]
+    api_key_id: Optional[str] = None
+
+
+def resolve_auth_context(
+    request: Request,
+    authorization: Optional[str] = None,
+) -> AuthContext:
+    """Resolve user identity and scopes from X-API-Key, Bearer token, or cookies."""
+    raw_api_key = request.headers.get("x-api-key")
+    auth_hdr = authorization or request.headers.get("authorization")
+    if not raw_api_key and auth_hdr and auth_hdr.startswith("Bearer nxp_"):
+        raw_api_key = auth_hdr.removeprefix("Bearer ").strip()
+
+    if raw_api_key:
+        rec = database.get_api_key_by_hash(hash_api_key(raw_api_key))
+        if not rec or rec.get("revoked_at"):
+            raise HTTPException(status_code=401, detail="Invalid or revoked API key.")
+        exp = rec.get("expires_at")
+        if exp and str(exp) <= datetime.now(timezone.utc).isoformat():
+            raise HTTPException(status_code=401, detail="API key has expired.")
+        database.touch_api_key_last_used(rec["id"])
+        return AuthContext(
+            user_id=str(rec["user_id"]),
+            auth_method="api_key",
+            scopes=set(rec.get("scopes") or []),
+            api_key_id=rec["id"],
+        )
+
+    uid = extract_user_id(request, auth_hdr)
+    if uid:
+        return AuthContext(
+            user_id=str(uid),
+            auth_method="jwt",
+            scopes=ALL_API_SCOPES | SESSION_ONLY_SCOPES,
+        )
+    return AuthContext(
+        user_id="guest",
+        auth_method="guest",
+        scopes=ALL_API_SCOPES | SESSION_ONLY_SCOPES,
+    )
+
+
+def require_scope(scope: str):
+    """FastAPI dependency enforcing a required permission scope."""
+    async def _dep(request: Request) -> AuthContext:
+        ctx = resolve_auth_context(request)
+        if scope not in ctx.scopes:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Missing required scope: {scope}",
+            )
+        return ctx
+    return _dep
 
 
 def extract_user_id(request: Request, authorization: Optional[str] = None) -> Optional[str]:
