@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/providers/auth_provider.dart';
+import '../../widgets/scramble_loader.dart';
 
 class RegisterScreen extends ConsumerStatefulWidget {
   const RegisterScreen({super.key});
@@ -177,10 +178,10 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
               child: ElevatedButton(
                 onPressed: auth.isLoading ? null : _register,
                 child: auth.isLoading
-                    ? const SizedBox(
-                        height: 20,
-                        width: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
+                    ? const ScrambleLoader(
+                        target: 'WAIT',
+                        fontSize: 11,
+                        color: Colors.black,
                       )
                     : const Text('Create Account'),
               ),

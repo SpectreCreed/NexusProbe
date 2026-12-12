@@ -24,6 +24,8 @@
 
 * { box-sizing: border-box; }
 
+[x-cloak] { display: none !important; }
+
 html { scroll-behavior: smooth; }
 
 body {
@@ -581,6 +583,86 @@ body {
   background: rgba(239,68,68,0.1);
   color: #fca5a5;
   border: 1px solid rgba(239,68,68,0.2);
+}
+.connection-account-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  background: rgba(99,102,241,0.12);
+  color: #c7d2fe;
+  border: 1px solid rgba(99,102,241,0.25);
+}
+.connection-domain-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  background: rgba(6,182,212,0.1);
+  color: #a5f3fc;
+  border: 1px solid rgba(6,182,212,0.22);
+}
+.connections-email-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(139,92,246,0.08);
+  border: 1px solid rgba(139,92,246,0.18);
+}
+.connections-group-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.connections-group {
+  min-width: 0;
+}
+.connection-chip-hidden {
+  display: none !important;
+}
+.connections-show-all {
+  margin-top: 8px;
+  font-size: 0.75rem;
+  color: var(--accent-indigo);
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  font-family: 'Inter', sans-serif;
+  font-weight: 500;
+}
+.connections-show-all:hover {
+  color: #a5b4fc;
+  text-decoration: underline;
+}
+
+/* ─── BEUI scramble loader (Jinja port) ─── */
+.scramble-loader {
+  display: inline-block;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-weight: 500;
+  letter-spacing: 0.2em;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.7rem;
+  color: currentColor;
+  min-width: 5.5em;
+  text-align: center;
+}
+.scramble-loader--md {
+  font-size: 0.85rem;
+  min-width: 7em;
+}
+.scramble-loader--lg {
+  font-size: 1rem;
+  min-width: 8.5em;
+}
+.htmx-indicator .scramble-loader {
+  color: #fff;
 }
 
 /* ─── Aggregation Cards (Dates, Locations, Links) ─── */

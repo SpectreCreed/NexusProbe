@@ -8,9 +8,10 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import {
-  History, Search, RefreshCw, Trash2, GitCompare, ExternalLink, Loader2,
+  History, Search, RefreshCw, Trash2, GitCompare, ExternalLink,
 } from "lucide-react";
 import { toast } from "sonner";
+import { Loader } from "@/components/motion/loader";
 
 const TYPE_FILTERS = ["all", "email", "username", "name", "phone", "domain"] as const;
 
@@ -171,8 +172,9 @@ export default function HistoryPage() {
       )}
 
       {loading ? (
-        <div className="flex items-center gap-2 text-sm text-muted-foreground py-12 justify-center">
-          <Loader2 className="w-4 h-4 animate-spin" /> Loading history…
+        <div className="flex items-center gap-3 text-sm text-muted-foreground py-12 justify-center">
+          <Loader variant="scramble" size={24} />
+          <span>Loading history…</span>
         </div>
       ) : searches.length === 0 ? (
         <Card className="border-white/5 bg-white/[0.02]">

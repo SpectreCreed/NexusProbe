@@ -7,6 +7,7 @@ import '../../core/theme/app_theme.dart';
 import '../../core/providers/auth_provider.dart';
 import '../../core/providers/search_provider.dart';
 import '../../core/models/osint_results.dart';
+import '../../widgets/scramble_loader.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
@@ -185,11 +186,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                             child: ElevatedButton.icon(
                               onPressed: searchState.isLoading ? null : _search,
                               icon: searchState.isLoading
-                                  ? const SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                          strokeWidth: 2, color: Colors.black),
+                                  ? const ScrambleLoader(
+                                      target: 'WAIT',
+                                      fontSize: 10,
+                                      color: Colors.black,
                                     )
                                   : const Icon(Icons.radar_rounded, size: 20),
                               label: Text(
@@ -267,7 +267,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     loading: () => const Center(
                       child: Padding(
                         padding: EdgeInsets.all(24),
-                        child: CircularProgressIndicator(),
+                        child: ScrambleLoader(
+                          target: 'LOADING',
+                          fontSize: 16,
+                          color: AppTheme.accent,
+                        ),
                       ),
                     ),
                     error: (e, _) => _EmptyHistory(),

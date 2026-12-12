@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/providers/auth_provider.dart';
 import '../../core/api/api_client.dart';
+import '../../widgets/scramble_loader.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
@@ -151,11 +152,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 horizontal: 16, vertical: 14),
                           ),
                           child: _isSaving
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                      strokeWidth: 2, color: Colors.black),
+                              ? const ScrambleLoader(
+                                  target: 'WAIT',
+                                  fontSize: 10,
+                                  color: Colors.black,
                                 )
                               : const Text('Save'),
                         ),

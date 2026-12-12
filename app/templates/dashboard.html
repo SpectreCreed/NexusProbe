@@ -258,32 +258,131 @@ acc.service, 'domain': get_domain(acc.service)}) %}{% endfor %}
 {% endif %}
 
 {# ══════════════════════════════════════════════════ #}
-{# CONNECTION GRAPH #}
+{# CONNECTIONS (grouped findings) #}
 {# ══════════════════════════════════════════════════ #}
-<div class="glass-card p-6 mb-5 fade-in-delay-1">
+{% set conn_data = namespace(breaches=[], accounts=[], domains=[]) %}
+{% for breach in breaches %}
+  {% if breach is mapping and breach.get('name') %}
+    {% set _ = conn_data.breaches.append(breach.get('name')) %}
+  {% elif breach.name is defined %}
+    {% set _ = conn_data.breaches.append(breach.name) %}
+  {% endif %}
+{% endfor %}
+{% for acc in found_accounts %}
+  {% if acc is mapping and acc.get('service') %}
+    {% set _ = conn_data.accounts.append(acc.get('service')) %}
+  {% elif acc.service is defined %}
+    {% set _ = conn_data.accounts.append(acc.service) %}
+  {% endif %}
+{% endfor %}
+{% if github.get('found') %}
+  {% set conn_ns = namespace(has_github=false) %}
+  {% for acc in found_accounts %}
+    {% set svc_l = (acc.get('service') if acc is mapping else acc.service) | lower %}
+    {% if svc_l in ['github', 'github.com'] %}
+      {% set conn_ns.has_github = true %}
+    {% endif %}
+  {% endfor %}
+  {% if not conn_ns.has_github %}
+    {% set _ = conn_data.accounts.append('GitHub: @' ~ (github.get('username') or '')) %}
+  {% endif %}
+{% endif %}
+{% if domain.get('domain') %}
+  {% set _ = conn_data.domains.append(domain.get('domain')) %}
+{% endif %}
+{% set connection_breaches = conn_data.breaches %}
+{% set connection_accounts = conn_data.accounts %}
+{% set connection_domains = conn_data.domains %}
+{% if connection_breaches or connection_accounts or connection_domains %}
+<div class="glass-card p-6 mb-5 fade-in-delay-1" data-connections-panel>
   <div class="section-header mb-4">
-    <div class="section-icon bg-violet-500/15 text-violet-400"><i data-lucide="network" class="w-5 h-5"></i></div>
-    <h2 class="section-title">Connection Graph</h2>
-    <span class="text-slate-600 text-xs ml-auto">Hover nodes for details</span>
+    <div class="section-icon bg-violet-500/15 text-violet-400"><i data-lucide="link-2" class="w-5 h-5"></i></div>
+    <h2 class="section-title">Connections</h2>
   </div>
-  <div id="connection-graph" class="w-full" style="height: 320px; position: relative;">
-    <svg id="graph-svg" width="100%" height="100%"></svg>
-    <div id="graph-tooltip" style="position:absolute;pointer-events:none;display:none;"
-      class="glass-card px-3 py-2 text-xs text-slate-200 shadow-xl z-10"></div>
+
+  <div class="connections-email-header mb-4">
+    <span class="w-2.5 h-2.5 rounded-full bg-violet-500 shrink-0" aria-hidden="true"></span>
+    <span class="mono text-slate-200 text-sm font-medium break-all">{{ email }}</span>
   </div>
-  <div class="flex items-center gap-4 mt-3 text-xs text-slate-600">
-    <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-violet-500 inline-block"></span>
-      Email</span>
-    <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-red-500 inline-block"></span>
-      Breach</span>
-    <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-indigo-500 inline-block"></span>
-      Account</span>
-    <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-cyan-500 inline-block"></span>
-      Domain</span>
-    <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-emerald-500 inline-block"></span>
-      GitHub</span>
+
+  <label class="block mb-5">
+    <span class="service-meta-label mb-1.5 block">Filter findings</span>
+    <input type="search" data-connections-search placeholder="Search breaches, accounts, domain…"
+      class="search-input text-sm py-3 px-4" autocomplete="off" />
+  </label>
+
+  <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+    {% if connection_breaches %}
+    <div class="connections-group">
+      <div class="connections-group-header">
+        <span class="w-2 h-2 rounded-full bg-red-500" aria-hidden="true"></span>
+        <span class="text-slate-300 text-sm font-semibold">Breaches</span>
+        <span class="section-count" style="margin-left: auto;" data-connections-count="breaches">{{ connection_breaches | length }}</span>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        {% for name in connection_breaches %}
+        <span class="breach-source-tag connection-chip"
+          data-connection-group="breaches"
+          data-connection-index="{{ loop.index0 }}"
+          data-connection-label="{{ name | e }}">{{ name }}</span>
+        {% endfor %}
+      </div>
+      <p class="text-slate-600 text-xs mt-2" data-connections-empty="breaches" hidden>No breaches match your filter.</p>
+      {% if connection_breaches | length > 12 %}
+      <button type="button" class="connections-show-all" data-connections-show-all="breaches">
+        Show all ({{ connection_breaches | length }})</button>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    {% if connection_accounts %}
+    <div class="connections-group">
+      <div class="connections-group-header">
+        <span class="w-2 h-2 rounded-full bg-indigo-500" aria-hidden="true"></span>
+        <span class="text-slate-300 text-sm font-semibold">Accounts</span>
+        <span class="section-count" style="margin-left: auto;" data-connections-count="accounts">{{ connection_accounts | length }}</span>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        {% for name in connection_accounts %}
+        <span class="connection-account-tag connection-chip"
+          data-connection-group="accounts"
+          data-connection-index="{{ loop.index0 }}"
+          data-connection-label="{{ name | e }}">{{ name }}</span>
+        {% endfor %}
+      </div>
+      <p class="text-slate-600 text-xs mt-2" data-connections-empty="accounts" hidden>No accounts match your filter.</p>
+      {% if connection_accounts | length > 12 %}
+      <button type="button" class="connections-show-all" data-connections-show-all="accounts">
+        Show all ({{ connection_accounts | length }})</button>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    {% if connection_domains %}
+    <div class="connections-group">
+      <div class="connections-group-header">
+        <span class="w-2 h-2 rounded-full bg-cyan-500" aria-hidden="true"></span>
+        <span class="text-slate-300 text-sm font-semibold">Domain</span>
+        <span class="section-count" style="margin-left: auto;" data-connections-count="domain">{{ connection_domains | length }}</span>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        {% for name in connection_domains %}
+        <span class="connection-domain-tag connection-chip"
+          data-connection-group="domain"
+          data-connection-index="{{ loop.index0 }}"
+          data-connection-label="{{ name | e }}">{{ name }}</span>
+        {% endfor %}
+      </div>
+      <p class="text-slate-600 text-xs mt-2" data-connections-empty="domain" hidden>No domain matches your filter.</p>
+      {% if connection_domains | length > 12 %}
+      <button type="button" class="connections-show-all" data-connections-show-all="domain">
+        Show all ({{ connection_domains | length }})</button>
+      {% endif %}
+    </div>
+    {% endif %}
   </div>
 </div>
+{% endif %}
 
 {# ══════════════════════════════════════════════════ #}
 {# ACCOUNTS & PLATFORMS #}
@@ -985,39 +1084,7 @@ acc.service, 'domain': get_domain(acc.service)}) %}{% endfor %}
     initAccountsChart(categories);
     {% endif %}
 
-    // D3 connection graph
-    const graphNodes = [
-      { id: 'email', label: '{{ email }}', type: 'email' },
-      {% if results.get('domain') %}
-    { id: 'domain_{{ results.get("domain", {}).get("domain", "") }}', label: '{{ results.get("domain", {}).get("domain", "") }}', type: 'domain' },
-    {% endif %}
-    {% if results.get('github', {}).get('found') %}
-    { id: 'github_node', label: 'GitHub: @{{ results.get("github", {}).get("username", "") }}', type: 'account' },
-    {% endif %}
-    {% for breach in breaches[: 10] %}
-    { id: 'breach_{{ loop.index }}', label: '{{ breach.name }}', type: 'breach' },
-    {% endfor %}
-    {% for acc in found_accounts[: 12] %}
-    { id: 'acc_{{ loop.index }}', label: '{{ acc.service }}', type: 'account' },
-    {% endfor %}
-  ];
-    const graphLinks = [
-      {% if results.get('domain') %}
-    { source: 'email', target: 'domain_{{ results.get("domain", {}).get("domain", "") }}' },
-    {% endif %}
-    {% if results.get('github', {}).get('found') %}
-    { source: 'email', target: 'github_node' },
-    {% endif %}
-    {% for breach in breaches[: 10] %}
-    { source: 'email', target: 'breach_{{ loop.index }}' },
-    {% endfor %}
-    {% for acc in found_accounts[: 12] %}
-    { source: 'email', target: 'acc_{{ loop.index }}' },
-    {% endfor %}
-  ];
-    if (graphNodes.length > 1) {
-      initConnectionGraph(graphNodes, graphLinks);
-    }
+    initConnectionsPanel(document.querySelector('[data-connections-panel]'));
 });
   </script>
   {% endif %}

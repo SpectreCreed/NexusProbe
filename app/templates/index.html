@@ -68,11 +68,8 @@
           </svg>
           <span>Investigate</span>
         </span>
-        <span id="search-spinner" class="htmx-indicator">
-          <svg class="animate-spin w-5 h-5 text-white" fill="none" viewBox="0 0 24 24">
-            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/>
-            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"/>
-          </svg>
+        <span id="search-spinner" class="htmx-indicator flex items-center justify-center">
+          <span class="scramble-loader scramble-loader--md" data-scramble-target="WAIT" role="status" aria-label="Loading"></span>
         </span>
       </button>
     </form>

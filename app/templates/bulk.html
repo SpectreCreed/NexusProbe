@@ -93,7 +93,8 @@
 
         <template x-if="uploading">
           <div class="flex flex-col items-center gap-3">
-            <div class="w-10 h-10 border-2 border-violet-500 border-t-transparent rounded-full animate-spin"></div>
+            <span class="scramble-loader scramble-loader--lg text-violet-300" data-scramble-target="LOADING" role="status" aria-label="Loading"
+              x-init="window.initScrambleLoader && initScrambleLoader($el)"></span>
             <p class="text-slate-300 font-medium">Uploading & starting scans…</p>
           </div>
         </template>

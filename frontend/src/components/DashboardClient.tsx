@@ -5,9 +5,10 @@ import { useRouter } from "next/navigation";
 import { apiFetch } from "@/lib/api";
 import { streamSearchEvents } from "@/lib/sse";
 import IdentityGraph from "@/components/IdentityGraph";
+import { Loader } from "@/components/motion/loader";
 import { toast } from "sonner";
 import {
-  Loader2, AlertCircle, ArrowLeft, MapPin, Building2, Users,
+  AlertCircle, ArrowLeft, MapPin, Building2, Users,
   Star, ExternalLink, Globe, ShieldAlert, ShieldCheck, ShieldX,
   Mail, Code2, BookOpen, Calendar, Link2, AlertTriangle,
   CheckCircle2, Server, Lock, Database, ChevronRight, Eye,
@@ -323,7 +324,7 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
     return (
       <div className="max-w-6xl mx-auto p-4 md:p-8 space-y-6">
         <div className="flex items-center gap-3 text-indigo-400">
-          <Loader2 className="w-5 h-5 animate-spin" />
+          <Loader variant="scramble" size={28} className="text-indigo-400" />
           <span className="text-sm font-medium">
             {status === "pending" ? "Queuing search…" : `Running Wave 1 OSINT modules for ${email || searchId}…`}
           </span>
@@ -494,7 +495,7 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
 
         {(streaming || status === "processing") && (
           <div className="flex flex-wrap items-center gap-2 text-xs bg-indigo-500/10 border border-indigo-500/20 px-3 py-1.5 rounded-full">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+            <Loader variant="scramble" size={20} className="text-indigo-400" />
             <span className="text-indigo-300 font-medium">
               {stage === "wave1_started" && "Wave 1: Seed Lookup"}
               {stage === "pivots_extracted" && "Extracting Pivots"}
@@ -1178,7 +1179,7 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-200 text-[10px] font-semibold transition-colors disabled:opacity-50"
                         >
                           {isScanning ? (
-                            <><Loader2 className="w-2.5 h-2.5 animate-spin" /> Scanning</>
+                            <><Loader variant="scramble" size={14} labels={{ scramble: "WAIT" }} className="text-indigo-200" /> Scanning</>
                           ) : (
                             "Deep Scan"
                           )}

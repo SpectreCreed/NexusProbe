@@ -178,6 +178,10 @@ function copyToClipboard(text) {
 }
 
 // ─── HTMX events ────────────────────────────────────────────────────────────
+document.addEventListener('DOMContentLoaded', () => {
+  initConnectionsPanel(document.querySelector('[data-connections-panel]'));
+});
+
 document.addEventListener('htmx:afterSwap', (e) => {
   // Re-run chart init after HTMX swap if needed
   const gaugeEl = e.detail.target?.querySelector?.('#risk-gauge');
@@ -186,115 +190,59 @@ document.addEventListener('htmx:afterSwap', (e) => {
   }
 });
 
-// ─── D3 Connection Graph (Phase 2) ──────────────────────────────────────────
-function initConnectionGraph(nodes, links) {
-  if (typeof d3 === 'undefined') return;
-  const container = document.getElementById('connection-graph');
-  const svg = d3.select('#graph-svg');
-  const tooltip = document.getElementById('graph-tooltip');
-  if (!container || svg.empty()) return;
+// ─── Grouped connections (dashboard) ────────────────────────────────────────
+const CONNECTIONS_DISPLAY_LIMIT = 12;
 
-  const W = container.clientWidth || 800;
-  const H = container.clientHeight || 340;
+function initConnectionsPanel(root) {
+  if (!root) return;
 
-  const nodeColors = {
-    email:   '#8b5cf6',  // violet
-    breach:  '#ef4444',  // red
-    account: '#6366f1',  // indigo
-    domain:  '#06b6d4',  // cyan
+  const input = root.querySelector('[data-connections-search]');
+  const chips = root.querySelectorAll('.connection-chip');
+  const expanded = { breaches: false, accounts: false, domain: false };
+
+  const updateGroupCounts = () => {
+    root.querySelectorAll('[data-connections-count]').forEach((el) => {
+      const group = el.dataset.connectionsCount;
+      const visible = root.querySelectorAll(
+        `.connection-chip[data-connection-group="${group}"]:not(.connection-chip-hidden)`
+      ).length;
+      el.textContent = String(visible);
+    });
   };
-  const nodeRadius = { email: 20, breach: 9, account: 9, domain: 13 };
 
-  // Zoom behaviour
-  const zoomG = svg.append('g');
-  svg.call(
-    d3.zoom()
-      .scaleExtent([0.3, 3])
-      .on('zoom', (e) => zoomG.attr('transform', e.transform))
-  );
+  const applyFilter = () => {
+    const q = (input?.value || '').trim().toLowerCase();
+    chips.forEach((chip) => {
+      const label = (chip.dataset.connectionLabel || chip.textContent || '').trim();
+      const group = chip.dataset.connectionGroup;
+      const index = Number(chip.dataset.connectionIndex);
+      let show = true;
+      if (q && !label.toLowerCase().includes(q)) show = false;
+      else if (!q && !expanded[group] && index >= CONNECTIONS_DISPLAY_LIMIT) show = false;
+      chip.classList.toggle('connection-chip-hidden', !show);
+    });
+    root.querySelectorAll('[data-connections-empty]').forEach((el) => {
+      const group = el.dataset.connectionsEmpty;
+      const visible = root.querySelectorAll(
+        `.connection-chip[data-connection-group="${group}"]:not(.connection-chip-hidden)`
+      ).length;
+      el.hidden = !(q && visible === 0);
+    });
+    root.querySelectorAll('[data-connections-show-all]').forEach((btn) => {
+      const group = btn.dataset.connectionsShowAll;
+      const total = root.querySelectorAll(`.connection-chip[data-connection-group="${group}"]`).length;
+      btn.hidden = !!(q || expanded[group] || total <= CONNECTIONS_DISPLAY_LIMIT);
+    });
+    updateGroupCounts();
+  };
 
-  // Arrow marker
-  svg.append('defs').append('marker')
-    .attr('id', 'arrow')
-    .attr('viewBox', '0 -4 8 8')
-    .attr('refX', 18).attr('refY', 0)
-    .attr('markerWidth', 6).attr('markerHeight', 6)
-    .attr('orient', 'auto')
-    .append('path')
-    .attr('d', 'M0,-4L8,0L0,4')
-    .attr('fill', 'rgba(99,102,241,0.4)');
-
-  // Force simulation (responsive force constants)
-  const isMobile = W < 500;
-  const centralDistance = isMobile ? 65 : 100;
-  const leafDistance = isMobile ? 45 : 60;
-  const chargeStrength = isMobile ? -80 : -180;
-  const collideRadius = isMobile ? 4 : 8;
-
-  const simulation = d3.forceSimulation(nodes)
-    .force('link', d3.forceLink(links).id(d => d.id).distance(d => {
-      return d.source.type === 'email' ? centralDistance : leafDistance;
-    }))
-    .force('charge', d3.forceManyBody().strength(chargeStrength))
-    .force('center', d3.forceCenter(W / 2, H / 2))
-    .force('collision', d3.forceCollide().radius(d => (nodeRadius[d.type] || 10) + collideRadius));
-
-  // Links
-  const link = zoomG.append('g')
-    .selectAll('line')
-    .data(links)
-    .join('line')
-    .attr('stroke', 'rgba(99,102,241,0.25)')
-    .attr('stroke-width', 1.5)
-    .attr('marker-end', 'url(#arrow)');
-
-  // Nodes group
-  const node = zoomG.append('g')
-    .selectAll('g')
-    .data(nodes)
-    .join('g')
-    .attr('cursor', 'grab')
-    .call(d3.drag()
-      .on('start', (e, d) => { if (!e.active) simulation.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; })
-      .on('drag', (e, d) => { d.fx = e.x; d.fy = e.y; })
-      .on('end', (e, d) => { if (!e.active) simulation.alphaTarget(0); d.fx = null; d.fy = null; })
-    );
-
-  // Circle
-  node.append('circle')
-    .attr('r', d => nodeRadius[d.type] || 9)
-    .attr('fill', d => nodeColors[d.type] || '#6366f1')
-    .attr('fill-opacity', 0.85)
-    .attr('stroke', d => nodeColors[d.type] || '#6366f1')
-    .attr('stroke-width', 2)
-    .attr('stroke-opacity', 0.3);
-
-  // Label
-  node.append('text')
-    .attr('dy', d => (nodeRadius[d.type] || 9) + 14)
-    .attr('text-anchor', 'middle')
-    .attr('font-size', d => d.type === 'email' ? '11px' : '9px')
-    .attr('fill', '#94a3b8')
-    .text(d => d.label.length > 18 ? d.label.slice(0, 16) + '…' : d.label);
-
-  // Tooltip
-  node
-    .on('mouseover', (e, d) => {
-      tooltip.style.display = 'block';
-      tooltip.textContent = `${d.label} (${d.type})`;
-    })
-    .on('mousemove', (e) => {
-      const rect = container.getBoundingClientRect();
-      tooltip.style.left = (e.clientX - rect.left + 12) + 'px';
-      tooltip.style.top  = (e.clientY - rect.top  - 10) + 'px';
-    })
-    .on('mouseleave', () => { tooltip.style.display = 'none'; });
-
-  // Tick
-  simulation.on('tick', () => {
-    link
-      .attr('x1', d => d.source.x).attr('y1', d => d.source.y)
-      .attr('x2', d => d.target.x).attr('y2', d => d.target.y);
-    node.attr('transform', d => `translate(${d.x},${d.y})`);
+  input?.addEventListener('input', applyFilter);
+  root.querySelectorAll('[data-connections-show-all]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      expanded[btn.dataset.connectionsShowAll] = true;
+      applyFilter();
+    });
   });
+
+  applyFilter();
 }

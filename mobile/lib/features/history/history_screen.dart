@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/providers/search_provider.dart';
 import '../../core/models/osint_results.dart';
+import '../../widgets/scramble_loader.dart';
 
 class HistoryScreen extends ConsumerStatefulWidget {
   const HistoryScreen({super.key});
@@ -87,7 +88,13 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
                   ),
                 );
               },
-              loading: () => const Center(child: CircularProgressIndicator()),
+              loading: () => const Center(
+                child: ScrambleLoader(
+                  target: 'LOADING',
+                  fontSize: 16,
+                  color: AppTheme.accent,
+                ),
+              ),
               error: (e, _) => Center(
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,

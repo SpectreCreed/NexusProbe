@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { Search, Loader2, Mail, AtSign, User, Phone, Globe } from "lucide-react";
+import { Search, Mail, AtSign, User, Phone, Globe } from "lucide-react";
+import { Loader } from "@/components/motion/loader";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
@@ -130,7 +131,7 @@ export default function SearchForm() {
           className="h-12 px-8 min-w-36 text-base"
         >
           {loading ? (
-            <Loader2 className="w-5 h-5 animate-spin" />
+            <Loader variant="scramble" size={24} labels={{ scramble: "WAIT" }} />
           ) : (
             "Investigate"
           )}

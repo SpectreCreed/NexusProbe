@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { toast } from "sonner";
-import { Loader2 } from "lucide-react";
+import { Loader } from "@/components/motion/loader";
 
 export default function RegisterPage() {
   const [email, setEmail] = useState("");
@@ -61,7 +61,7 @@ export default function RegisterPage() {
           </CardContent>
           <CardFooter className="flex flex-col space-y-4">
             <Button className="w-full" type="submit" disabled={loading}>
-              {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {loading && <Loader variant="scramble" size={16} labels={{ scramble: "WAIT" }} className="mr-2" />}
               Register
             </Button>
             <div className="text-sm text-center text-muted-foreground">

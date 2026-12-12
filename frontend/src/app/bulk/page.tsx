@@ -6,7 +6,8 @@ import { apiFetch } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Layers, Upload, Play, Download, Loader2, ExternalLink } from "lucide-react";
+import { Layers, Upload, Play, Download, ExternalLink } from "lucide-react";
+import { Loader } from "@/components/motion/loader";
 import { toast } from "sonner";
 
 export default function BulkScanPage() {
@@ -175,7 +176,7 @@ export default function BulkScanPage() {
 
           <div className="flex justify-end">
             <Button onClick={handleStart} disabled={submitting} className="gap-2">
-              {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+              {submitting ? <Loader variant="scramble" size={16} labels={{ scramble: "WAIT" }} /> : <Play className="w-4 h-4" />}
               Start Batch Scan
             </Button>
           </div>

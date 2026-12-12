@@ -38,11 +38,8 @@
             {% if search.status == 'completed' %}
               <span class="badge badge-found">✓ Completed</span>
             {% elif search.status == 'processing' %}
-              <span class="badge" style="background:rgba(99,102,241,0.12);color:#818cf8;border:1px solid rgba(99,102,241,0.25);">
-                <svg class="animate-spin w-3 h-3" fill="none" viewBox="0 0 24 24">
-                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/>
-                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"/>
-                </svg>
+              <span class="badge inline-flex items-center gap-1.5" style="background:rgba(99,102,241,0.12);color:#818cf8;border:1px solid rgba(99,102,241,0.25);">
+                <span class="scramble-loader" style="font-size:0.6rem;min-width:3em;letter-spacing:0.12em;" data-scramble-target="WAIT" role="status" aria-label="Loading"></span>
                 Running
               </span>
             {% elif search.status == 'failed' %}
