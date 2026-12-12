@@ -9,6 +9,8 @@ import TimelineView from "@/components/viz/TimelineView";
 import GeoInfraMap from "@/components/viz/GeoInfraMap";
 import CaseNotesEditor from "@/components/cases/CaseNotesEditor";
 import AttachSearchModal from "@/components/cases/AttachSearchModal";
+import ShareLinkDialog from "@/components/share/ShareLinkDialog";
+import ReportBuilderModal from "@/components/reports/ReportBuilderModal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -24,6 +26,7 @@ import {
   Layers,
   Trash2,
   ExternalLink,
+  Share2,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -43,6 +46,8 @@ export default function CaseWorkspacePage({
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<WorkspaceTab>("overview");
   const [attachOpen, setAttachOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
 
   const loadWorkspace = async () => {
     setLoading(true);
@@ -151,6 +156,14 @@ export default function CaseWorkspacePage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => setShareOpen(true)}>
+            <Share2 className="w-3.5 h-3.5 mr-1.5" />
+            Share Case
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setReportOpen(true)}>
+            <FileText className="w-3.5 h-3.5 mr-1.5" />
+            Custom Report
+          </Button>
           <Button variant="outline" size="sm" onClick={() => setAttachOpen(true)}>
             <FolderPlus className="w-3.5 h-3.5 mr-1.5" />
             Attach Search
@@ -295,6 +308,18 @@ export default function CaseWorkspacePage({
         caseId={caseId}
         onClose={() => setAttachOpen(false)}
         onAttached={loadWorkspace}
+      />
+      <ShareLinkDialog
+        open={shareOpen}
+        resourceType="case"
+        resourceId={caseId}
+        onClose={() => setShareOpen(false)}
+      />
+      <ReportBuilderModal
+        open={reportOpen}
+        resourceType="case"
+        resourceId={caseId}
+        onClose={() => setReportOpen(false)}
       />
     </div>
   );

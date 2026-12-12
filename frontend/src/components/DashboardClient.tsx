@@ -10,6 +10,8 @@ import ResultFilterBar from "@/components/scan/ResultFilterBar";
 import TimelineView from "@/components/viz/TimelineView";
 import GeoInfraMap from "@/components/viz/GeoInfraMap";
 import AttachSearchModal from "@/components/cases/AttachSearchModal";
+import ShareLinkDialog from "@/components/share/ShareLinkDialog";
+import ReportBuilderModal from "@/components/reports/ReportBuilderModal";
 import { useWorkspaceStore, ModuleProgressItem } from "@/store/useWorkspaceStore";
 import { Loader } from "@/components/motion/loader";
 import { toast } from "sonner";
@@ -20,7 +22,7 @@ import {
   CheckCircle2, Server, Lock, Database, ChevronRight, Eye,
   GitBranch, KeyRound, Sparkles, Search, Briefcase, GraduationCap,
   Archive, FileText, Network, Download, Printer, FileWarning,
-  Phone, RefreshCw, GitCompare, Clock, FolderPlus,
+  Phone, RefreshCw, GitCompare, Clock, FolderPlus, Share2,
 } from "lucide-react";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import {
@@ -170,6 +172,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
   const [deepScanningHandles, setDeepScanningHandles] = useState<Record<string, boolean>>({});
   const [activeTab, setActiveTab] = useState<"dossier" | "graph" | "timeline" | "geo" | "evidence">("dossier");
   const [addToCaseOpen, setAddToCaseOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [reportBuilderOpen, setReportBuilderOpen] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [diffResult, setDiffResult] = useState<any | null>(null);
   const deepScanAbortRef = useRef<AbortController | null>(null);
@@ -647,8 +651,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
             type="button"
             onClick={() => setActiveTab("dossier")}
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "dossier"
-                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
-                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+              ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+              : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
               }`}
           >
             <Eye className="w-3.5 h-3.5" />
@@ -661,8 +665,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
             type="button"
             onClick={() => setActiveTab("graph")}
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "graph"
-                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
-                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+              ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+              : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
               }`}
           >
             <Network className="w-3.5 h-3.5" />
@@ -675,8 +679,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
             type="button"
             onClick={() => setActiveTab("timeline")}
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "timeline"
-                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
-                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+              ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+              : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
               }`}
           >
             <Clock className="w-3.5 h-3.5" />
@@ -686,8 +690,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
             type="button"
             onClick={() => setActiveTab("geo")}
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "geo"
-                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
-                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+              ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+              : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
               }`}
           >
             <MapPin className="w-3.5 h-3.5" />
@@ -697,8 +701,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
             type="button"
             onClick={() => setActiveTab("evidence")}
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all border ${activeTab === "evidence"
-                ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
-                : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
+              ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/40"
+              : "bg-white/[0.02] text-muted-foreground border-white/10 hover:text-foreground"
               }`}
           >
             <FileWarning className="w-3.5 h-3.5" />
@@ -710,6 +714,15 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => router.push(`/protect/${searchId}`)} className="gap-1.5 text-xs text-emerald-300 border-emerald-500/30">
+            <ShieldCheck className="w-3.5 h-3.5" /> Protect
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setShareOpen(true)} className="gap-1.5 text-xs">
+            <Share2 className="w-3.5 h-3.5" /> Share
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setReportBuilderOpen(true)} className="gap-1.5 text-xs">
+            <FileText className="w-3.5 h-3.5" /> Custom Report
+          </Button>
           <Button variant="outline" size="sm" onClick={() => setAddToCaseOpen(true)} className="gap-1.5 text-xs">
             <FolderPlus className="w-3.5 h-3.5" /> Add to Case
           </Button>
@@ -1322,8 +1335,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
                           <Badge
                             variant="outline"
                             className={`text-[10px] ${sp.bucket === "verified" || sp.confidence === "high"
-                                ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
-                                : "border-amber-500/30 text-amber-300 bg-amber-500/10"
+                              ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
+                              : "border-amber-500/30 text-amber-300 bg-amber-500/10"
                               }`}
                           >
                             {sp.bucket ? `${sp.bucket} ${Math.round((sp.confidence_score ?? 0) * 100)}%` : sp.confidence}
@@ -1478,8 +1491,8 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
                           <Badge
                             variant="outline"
                             className={`text-[10px] shrink-0 ${isLinkedIn
-                                ? "border-blue-500/40 bg-blue-500/15 text-blue-300"
-                                : "border-white/10 text-muted-foreground"
+                              ? "border-blue-500/40 bg-blue-500/15 text-blue-300"
+                              : "border-white/10 text-muted-foreground"
                               }`}
                           >
                             {isLinkedIn ? "LinkedIn" : d.source || "web"}
@@ -1518,10 +1531,10 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
                         <Badge
                           variant="outline"
                           className={`text-[10px] ${professional.confidence === "high"
-                              ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
-                              : professional.confidence === "medium"
-                                ? "border-amber-500/30 text-amber-300 bg-amber-500/10"
-                                : "border-white/10 text-muted-foreground"
+                            ? "border-emerald-500/30 text-emerald-300 bg-emerald-500/10"
+                            : professional.confidence === "medium"
+                              ? "border-amber-500/30 text-amber-300 bg-amber-500/10"
+                              : "border-white/10 text-muted-foreground"
                             }`}
                         >
                           {professional.confidence}
@@ -1902,6 +1915,18 @@ export default function DashboardClient({ searchId }: { searchId: string }) {
         mode="add-search-to-existing-case"
         searchId={searchId}
         onClose={() => setAddToCaseOpen(false)}
+      />
+      <ShareLinkDialog
+        open={shareOpen}
+        resourceType="search"
+        resourceId={searchId}
+        onClose={() => setShareOpen(false)}
+      />
+      <ReportBuilderModal
+        open={reportBuilderOpen}
+        resourceType="search"
+        resourceId={searchId}
+        onClose={() => setReportBuilderOpen(false)}
       />
 
       {activeTab === "evidence" && (

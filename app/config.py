@@ -74,6 +74,22 @@ class Settings(BaseSettings):
     enable_nominatim_geocode: bool = True
     geoip_mmdb_path: Optional[str] = None
 
+    # Privacy, Compliance, Share Links & Report Builder (Phase C)
+    optout_pepper: str = ""
+    optout_challenge_ttl_minutes: int = 30
+    turnstile_secret_key: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = "no-reply@nexusprobe.local"
+    public_app_url: str = "http://localhost:3000"
+    enable_weasyprint: bool = False
+
+    @property
+    def effective_optout_pepper(self) -> str:
+        return self.optout_pepper.strip() or self.app_secret_key
+
     # CORS (comma-separated origins)
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 

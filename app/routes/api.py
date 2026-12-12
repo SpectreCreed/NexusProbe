@@ -33,7 +33,7 @@ import io
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, HTTPException, Header, Query
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, EmailStr
 
 from app import database
@@ -47,15 +47,24 @@ from app.models import (
     CaseNoteCreate,
     CaseNoteUpdate,
     CaseUpdate,
+    CustomReportRequest,
     GraphPivotRequest,
     OptOutRequest,
+    OptOutRequestCreate,
     OptOutResponse,
+    OptOutVerifyRequest,
     OsintResults,
     PivotDeepScanRequest,
     PivotDeepScanResponse,
+    PublicShareAccessRequest,
+    RemediationStatusPatch,
+    ReportBrandingConfig,
     SearchCreate,
     SearchType,
+    ShareLinkCreate,
+    ShareLinkMetadata,
 )
+from app.services import case_service, optout, redaction_service, remediation_service, report_builder
 from app.services.bulk_service import (
     create_bulk_batch,
     export_bulk_batch_csv,
@@ -1177,3 +1186,297 @@ async def api_search_cases(
     verify_search_access(database.get_search(search_id), user_id)
     cases = database.get_cases_for_search(search_id, user_id)
     return _ok({"cases": cases})
+
+
+# ---------------------------------------------------------------------------
+# Phase C: Public Opt-Out Portal, Self-Audit, Shareable Links & Report Builder
+# ---------------------------------------------------------------------------
+
+@router.post("/optout/request", summary="Request an opt-out verification challenge (public)")
+async def api_optout_request(
+    body: OptOutRequestCreate,
+    request: Request,
+):
+    client_ip = request.client.host if request.client else None
+    ok_turnstile = await optout.verify_turnstile_token(body.turnstile_token, client_ip)
+    if not ok_turnstile:
+        raise HTTPException(status_code=400, detail="CAPTCHA verification failed.")
+    try:
+        res = await optout.create_verification_challenge(
+            target=body.target,
+            target_type=body.target_type,
+            verification_method=body.verification_method,
+            requester_ip=client_ip,
+        )
+        return _ok(res)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/optout/verify", summary="Verify an opt-out challenge (public)")
+async def api_optout_verify(body: OptOutVerifyRequest):
+    try:
+        rec = await optout.verify_challenge(
+            request_id=body.request_id,
+            code=body.code,
+            profile_url=body.profile_url,
+        )
+        return _ok({
+            "request_id": rec["id"],
+            "status": rec["status"],
+            "verified_at": rec.get("verified_at"),
+        })
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/optout/status", summary="Check opt-out verification status (public, non-oracle)")
+async def api_optout_status(request_id: str = Query(...)):
+    rec = database.get_optout_request(request_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Verification request not found.")
+    return _ok({
+        "request_id": rec["id"],
+        "status": rec["status"],
+        "verified_at": rec.get("verified_at"),
+        "expires_at": rec.get("expires_at"),
+    })
+
+
+@router.post("/self-audit/{search_id}/generate", summary="Generate or refresh Self-Audit remediation plan")
+async def api_self_audit_generate(
+    search_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    rec = verify_search_access(database.get_search(search_id), user_id)
+    summary = remediation_service.generate_self_audit(user_id, rec)
+    return _ok({"summary": summary.model_dump(mode="json")})
+
+
+@router.get("/self-audit/{search_id}", summary="Get Self-Audit remediation summary")
+async def api_self_audit_get(
+    search_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    rec = verify_search_access(database.get_search(search_id), user_id)
+    summary = remediation_service.get_self_audit(user_id, rec)
+    return _ok({"summary": summary.model_dump(mode="json")})
+
+
+@router.patch("/self-audit/items/{item_id}", summary="Update remediation item status")
+async def api_self_audit_patch_item(
+    item_id: str,
+    body: RemediationStatusPatch,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    updated = database.update_remediation_item_status(user_id, item_id, body.status)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Remediation item not found.")
+    rec = verify_search_access(database.get_search(updated["search_id"]), user_id)
+    summary = remediation_service.get_self_audit(user_id, rec)
+    return _ok({"item": updated, "summary": summary.model_dump(mode="json")})
+
+
+def _to_share_meta(row: dict) -> dict:
+    from datetime import datetime, timezone
+    now_iso = datetime.now(timezone.utc).isoformat()
+    revoked = bool(row.get("revoked_at"))
+    expired = str(row.get("expires_at") or "") <= now_iso
+    max_v = row.get("max_views")
+    over_views = max_v is not None and int(row.get("view_count", 0)) >= int(max_v)
+    return ShareLinkMetadata(
+        id=row["id"],
+        resource_type=row["resource_type"],
+        resource_id=row["resource_id"],
+        title=row.get("title"),
+        redaction_mode=row.get("redaction_mode", "partial"),
+        has_passphrase=bool(row.get("passphrase_hash")),
+        max_views=max_v,
+        view_count=int(row.get("view_count", 0)),
+        expires_at=row["expires_at"],
+        revoked_at=row.get("revoked_at"),
+        last_accessed_at=row.get("last_accessed_at"),
+        created_at=row["created_at"],
+        is_active=not (revoked or expired or over_views),
+    ).model_dump(mode="json")
+
+
+@router.post("/shares", status_code=201, summary="Create a time-limited, redacted shareable link")
+async def api_create_share(
+    body: ShareLinkCreate,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    from datetime import datetime, timedelta, timezone
+    import uuid as _uuid
+
+    user_id = _extract_user(request, authorization)
+    if body.resource_type == "search":
+        verify_search_access(database.get_search(body.resource_id), user_id)
+    else:
+        if not database.get_case(body.resource_id, user_id):
+            raise HTTPException(status_code=404, detail="Case not found.")
+
+    raw_token, token_hash = redaction_service.generate_share_token()
+    now = datetime.now(timezone.utc)
+    expires_at = (now + timedelta(hours=body.expires_in_hours)).isoformat()
+    pass_hash = redaction_service.hash_passphrase(body.passphrase) if body.passphrase else None
+
+    row = database.create_shared_report({
+        "id": str(_uuid.uuid4()),
+        "user_id": database._effective_uid(user_id),
+        "resource_type": body.resource_type,
+        "resource_id": body.resource_id,
+        "token_hash": token_hash,
+        "title": body.title,
+        "redaction_mode": body.redaction_mode,
+        "passphrase_hash": pass_hash,
+        "max_views": body.max_views,
+        "view_count": 0,
+        "expires_at": expires_at,
+        "revoked_at": None,
+        "last_accessed_at": None,
+        "created_at": now.isoformat(),
+    })
+    share_url = f"{settings.public_app_url.rstrip('/')}/share/{raw_token}"
+    return JSONResponse(
+        {
+            "success": True,
+            "message": "Share link created.",
+            "share": _to_share_meta(row),
+            "token": raw_token,
+            "share_url": share_url,
+        },
+        status_code=201,
+    )
+
+
+@router.get("/shares", summary="List user's shareable links")
+async def api_list_shares(
+    request: Request,
+    resource_type: Optional[str] = Query(None),
+    resource_id: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    rows = database.list_shared_reports(user_id, resource_type=resource_type, resource_id=resource_id)
+    return _ok({"shares": [_to_share_meta(r) for r in rows]})
+
+
+@router.delete("/shares/{share_id}", summary="Revoke a shareable link")
+async def api_revoke_share(
+    share_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    revoked = database.revoke_shared_report(user_id, share_id)
+    if not revoked:
+        raise HTTPException(status_code=404, detail="Share link not found.")
+    return _ok({"share": _to_share_meta(revoked)})
+
+
+@router.post("/public/shares/{token}", summary="Access a public redacted shareable report")
+async def api_public_access_share(token: str, body: PublicShareAccessRequest):
+    from datetime import datetime, timezone
+
+    token_hash = redaction_service.hash_share_token(token)
+    row = database.get_shared_report_by_token_hash(token_hash)
+    if not row:
+        raise HTTPException(status_code=404, detail="Shared report not found.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if row.get("revoked_at") or str(row.get("expires_at") or "") <= now_iso:
+        raise HTTPException(status_code=410, detail="This shared report has expired or been revoked.")
+
+    max_v = row.get("max_views")
+    if max_v is not None and int(row.get("view_count", 0)) >= int(max_v):
+        raise HTTPException(status_code=410, detail="This shared report has reached its maximum view limit.")
+
+    if row.get("passphrase_hash"):
+        if not body.passphrase or not redaction_service.verify_passphrase(body.passphrase, row["passphrase_hash"]):
+            return JSONResponse(
+                {"detail": "Passphrase required.", "requires_passphrase": True},
+                status_code=401,
+            )
+
+    mode = row.get("redaction_mode", "partial")
+    if row["resource_type"] == "search":
+        rec = database.get_search(row["resource_id"])
+        if not rec:
+            raise HTTPException(status_code=404, detail="Underlying search not found.")
+        payload = redaction_service.redact_search_payload(rec, mode)
+    else:
+        dossier = await case_service.build_case_dossier(row["resource_id"], None)
+        if not dossier:
+            # fallback lookup ignoring user_id
+            raw_case = next((c for c in database._memory_store.get("cases", []) if c["id"] == row["resource_id"]), None)
+            if not raw_case:
+                raise HTTPException(status_code=404, detail="Underlying case not found.")
+            dossier = {"case": raw_case, "searches": [], "notes": []}
+        payload = redaction_service.redact_case_payload(dossier, mode)
+
+    updated = database.increment_shared_report_views(row["id"]) or row
+    return JSONResponse(
+        {
+            "success": True,
+            "share": _to_share_meta(updated),
+            "resource_type": row["resource_type"],
+            "payload": payload,
+        },
+        headers={
+            "Cache-Control": "no-store",
+            "X-Robots-Tag": "noindex, nofollow",
+        },
+    )
+
+
+@router.get("/settings/branding", summary="Get organization report branding settings")
+async def api_get_branding(
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    branding = database.get_report_branding(user_id)
+    return _ok({"branding": branding})
+
+
+@router.put("/settings/branding", summary="Update organization report branding settings")
+async def api_put_branding(
+    body: ReportBrandingConfig,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    saved = database.upsert_report_branding(user_id, body.model_dump())
+    return _ok({"branding": saved})
+
+
+@router.post("/export/custom", summary="Generate custom branded HTML5 or PDF report")
+async def api_export_custom_report(
+    body: CustomReportRequest,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    user_id = _extract_user(request, authorization)
+    if body.search_id:
+        verify_search_access(database.get_search(body.search_id), user_id)
+    elif body.case_id and not database.get_case(body.case_id, user_id):
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    try:
+        content, media_type, filename = await report_builder.generate_custom_report(user_id, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

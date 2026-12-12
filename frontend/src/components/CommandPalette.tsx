@@ -13,6 +13,8 @@ import {
   Clock,
   Sparkles,
   Briefcase,
+  ShieldCheck,
+  ShieldOff,
 } from "lucide-react";
 import { useWorkspaceStore } from "@/store/useWorkspaceStore";
 import { apiFetch } from "@/lib/api";
@@ -185,6 +187,22 @@ export default function CommandPalette() {
               >
                 <Cpu className="w-4 h-4 text-purple-400" />
                 <span>Background Jobs Queue</span>
+              </Command.Item>
+              <Command.Item
+                value="Protect My Footprint Self Audit"
+                onSelect={() => navigate("/protect")}
+                className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm cursor-pointer aria-selected:bg-white/10"
+              >
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Protect My Footprint (Self-Audit)</span>
+              </Command.Item>
+              <Command.Item
+                value="Public Opt-Out Privacy Portal"
+                onSelect={() => navigate("/opt-out")}
+                className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm cursor-pointer aria-selected:bg-white/10"
+              >
+                <ShieldOff className="w-4 h-4 text-amber-400" />
+                <span>Public Opt-Out Portal</span>
               </Command.Item>
             </Command.Group>
 

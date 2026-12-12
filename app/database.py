@@ -25,6 +25,10 @@ _memory_store: Dict[str, List[Dict]] = {
     "case_searches": [],  # Phase B: case <-> search links
     "case_notes": [],  # Phase B: case markdown notes
     "geocode_cache": {},  # Phase B: query_key -> entry dict
+    "optout_requests": {},  # Phase C: request_id -> dict
+    "remediation_items": {},  # Phase C: item_id -> dict
+    "shared_reports": {},  # Phase C: share_id -> dict
+    "report_branding": {},  # Phase C: user_id -> dict
 }
 
 _supabase_client = None
@@ -633,3 +637,314 @@ def set_geocode_cache(entry: Dict[str, Any]) -> Dict[str, Any]:
             print(f"[DB] set_geocode_cache failed: {exc}")
     _memory_store["geocode_cache"][entry["query_key"]] = entry
     return entry
+
+
+# ---------------------------------------------------------------------------
+# Phase C: Opt-Out Requests, Remediation Items, Shared Reports & Branding
+# ---------------------------------------------------------------------------
+
+def _effective_uid(user_id: Optional[str]) -> str:
+    return str(user_id) if user_id else "guest"
+
+
+def create_optout_request(record: Dict[str, Any]) -> Dict[str, Any]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("optout_requests").insert(record).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] create_optout_request failed: {exc}")
+    _memory_store["optout_requests"][record["id"]] = record
+    return record
+
+
+def get_optout_request(request_id: str) -> Optional[Dict[str, Any]]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("optout_requests").select("*").eq("id", request_id).single().execute()
+            return resp.data
+        except Exception as exc:
+            print(f"[DB] get_optout_request failed: {exc}")
+    return _memory_store["optout_requests"].get(request_id)
+
+
+def update_optout_request(request_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("optout_requests").update(updates).eq("id", request_id).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_optout_request failed: {exc}")
+    rec = _memory_store["optout_requests"].get(request_id)
+    if rec:
+        rec.update(updates)
+        return rec
+    return None
+
+
+def list_remediation_items(user_id: Optional[str], search_id: str) -> List[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("remediation_items")
+                .select("*")
+                .eq("search_id", search_id)
+                .eq("user_id", uid)
+                .order("impact_points", desc=True)
+                .execute()
+            )
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_remediation_items failed: {exc}")
+    items = [
+        it for it in _memory_store["remediation_items"].values()
+        if it["search_id"] == search_id and it["user_id"] == uid
+    ]
+    items.sort(key=lambda x: x.get("impact_points", 0), reverse=True)
+    return items
+
+
+def upsert_remediation_items(
+    user_id: Optional[str], search_id: str, items: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    existing = {it["rule_key"]: it for it in list_remediation_items(user_id, search_id)}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    to_save: List[Dict[str, Any]] = []
+
+    for item in items:
+        rkey = item["rule_key"]
+        prev = existing.get(rkey)
+        row = {
+            "id": prev["id"] if prev else str(uuid.uuid4()),
+            "user_id": uid,
+            "search_id": search_id,
+            "rule_key": rkey,
+            "category": item["category"],
+            "severity": item["severity"],
+            "title": item["title"],
+            "description": item["description"],
+            "action_url": item.get("action_url"),
+            "steps": item.get("steps", []),
+            "impact_points": int(item.get("impact_points", 10)),
+            "status": prev["status"] if prev else item.get("status", "todo"),
+            "source_module": item.get("source_module"),
+            "completed_at": prev.get("completed_at") if prev else None,
+            "created_at": prev["created_at"] if prev else now_iso,
+            "updated_at": now_iso,
+        }
+        to_save.append(row)
+
+    client = get_supabase()
+    if client and to_save:
+        try:
+            resp = (
+                client.table("remediation_items")
+                .upsert(to_save, on_conflict="search_id,rule_key")
+                .execute()
+            )
+            if resp.data:
+                return resp.data
+        except Exception as exc:
+            print(f"[DB] upsert_remediation_items failed: {exc}")
+
+    for row in to_save:
+        _memory_store["remediation_items"][row["id"]] = row
+    return list_remediation_items(user_id, search_id)
+
+
+def update_remediation_item_status(
+    user_id: Optional[str], item_id: str, status: str
+) -> Optional[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updates = {
+        "status": status,
+        "completed_at": now_iso if status == "done" else None,
+        "updated_at": now_iso,
+    }
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("remediation_items")
+                .update(updates)
+                .eq("id", item_id)
+                .eq("user_id", uid)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] update_remediation_item_status failed: {exc}")
+
+    rec = _memory_store["remediation_items"].get(item_id)
+    if rec and rec.get("user_id") == uid:
+        rec.update(updates)
+        return rec
+    return None
+
+
+def create_shared_report(record: Dict[str, Any]) -> Dict[str, Any]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("shared_reports").insert(record).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] create_shared_report failed: {exc}")
+    _memory_store["shared_reports"][record["id"]] = record
+    return record
+
+
+def list_shared_reports(
+    user_id: Optional[str],
+    resource_type: Optional[str] = None,
+    resource_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    client = get_supabase()
+    if client:
+        try:
+            q = client.table("shared_reports").select("*").eq("user_id", uid)
+            if resource_type:
+                q = q.eq("resource_type", resource_type)
+            if resource_id:
+                q = q.eq("resource_id", resource_id)
+            resp = q.order("created_at", desc=True).execute()
+            return resp.data or []
+        except Exception as exc:
+            print(f"[DB] list_shared_reports failed: {exc}")
+
+    rows = [s for s in _memory_store["shared_reports"].values() if s.get("user_id") == uid]
+    if resource_type:
+        rows = [s for s in rows if s.get("resource_type") == resource_type]
+    if resource_id:
+        rows = [s for s in rows if s.get("resource_id") == resource_id]
+    rows.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return rows
+
+
+def revoke_shared_report(user_id: Optional[str], share_id: str) -> Optional[Dict[str, Any]]:
+    uid = _effective_uid(user_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("shared_reports")
+                .update({"revoked_at": now_iso})
+                .eq("id", share_id)
+                .eq("user_id", uid)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] revoke_shared_report failed: {exc}")
+
+    rec = _memory_store["shared_reports"].get(share_id)
+    if rec and rec.get("user_id") == uid:
+        rec["revoked_at"] = now_iso
+        return rec
+    return None
+
+
+def get_shared_report_by_token_hash(token_hash: str) -> Optional[Dict[str, Any]]:
+    client = get_supabase()
+    if client:
+        try:
+            resp = (
+                client.table("shared_reports")
+                .select("*")
+                .eq("token_hash", token_hash)
+                .limit(1)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] get_shared_report_by_token_hash failed: {exc}")
+    return next(
+        (s for s in _memory_store["shared_reports"].values() if s.get("token_hash") == token_hash),
+        None,
+    )
+
+
+def increment_shared_report_views(share_id: str) -> Optional[Dict[str, Any]]:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    client = get_supabase()
+    if client:
+        try:
+            cur = client.table("shared_reports").select("view_count").eq("id", share_id).single().execute()
+            next_count = int((cur.data or {}).get("view_count", 0)) + 1
+            resp = (
+                client.table("shared_reports")
+                .update({"view_count": next_count, "last_accessed_at": now_iso})
+                .eq("id", share_id)
+                .execute()
+            )
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] increment_shared_report_views failed: {exc}")
+
+    rec = _memory_store["shared_reports"].get(share_id)
+    if rec:
+        rec["view_count"] = int(rec.get("view_count", 0)) + 1
+        rec["last_accessed_at"] = now_iso
+        return rec
+    return None
+
+
+def get_report_branding(user_id: Optional[str]) -> Dict[str, Any]:
+    uid = _effective_uid(user_id)
+    default = {
+        "user_id": uid,
+        "org_name": "NexusProbe Intelligence",
+        "logo_url": None,
+        "primary_color": "#0F172A",
+        "default_tlp": "TLP:AMBER",
+        "footer_text": "Confidential — Generated by NexusProbe OSINT Platform",
+    }
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("report_branding").select("*").eq("user_id", uid).limit(1).execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] get_report_branding failed: {exc}")
+    return _memory_store["report_branding"].get(uid, default)
+
+
+def upsert_report_branding(user_id: Optional[str], config: Dict[str, Any]) -> Dict[str, Any]:
+    uid = _effective_uid(user_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    row = {
+        "user_id": uid,
+        "org_name": config.get("org_name", "NexusProbe Intelligence"),
+        "logo_url": config.get("logo_url"),
+        "primary_color": config.get("primary_color", "#0F172A"),
+        "default_tlp": config.get("default_tlp", "TLP:AMBER"),
+        "footer_text": config.get("footer_text", "Confidential — Generated by NexusProbe OSINT Platform"),
+        "updated_at": now_iso,
+    }
+    client = get_supabase()
+    if client:
+        try:
+            resp = client.table("report_branding").upsert(row, on_conflict="user_id").execute()
+            if resp.data:
+                return resp.data[0]
+        except Exception as exc:
+            print(f"[DB] upsert_report_branding failed: {exc}")
+    _memory_store["report_branding"][uid] = row
+    return row

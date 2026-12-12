@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Search, History, Layers, Shield, GitCompare, Cpu, Briefcase } from "lucide-react";
+import { Search, History, Layers, Shield, GitCompare, Cpu, Briefcase, ShieldCheck, ShieldOff } from "lucide-react";
 import { useWorkspaceStore } from "@/store/useWorkspaceStore";
 
 const NAV_ITEMS = [
@@ -12,6 +12,8 @@ const NAV_ITEMS = [
   { href: "/bulk", label: "Bulk Scan", icon: Layers },
   { href: "/diff", label: "Diff", icon: GitCompare },
   { href: "/jobs", label: "Jobs", icon: Cpu },
+  { href: "/protect", label: "Protect", icon: ShieldCheck },
+  { href: "/opt-out", label: "Opt-Out", icon: ShieldOff },
 ];
 
 export default function Navbar() {
